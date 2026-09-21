@@ -84,7 +84,10 @@ pub fn generate_summary(
     app: AppHandle,
     state: State<'_, AppState>,
     event_id: i64,
-    sections: Vec<Section>,
+    // The ticked sections. `None` means the caller did not say, and the stored selection
+    // is used — not the same as an empty list, where the caller said "none" and there is
+    // nothing to write.
+    sections: Option<Vec<Section>>,
 ) -> CommandResult<()> {
     if !summary::is_available() {
         return Err(CommandError {
@@ -103,12 +106,17 @@ pub fn generate_summary(
         });
     }
 
-    if sections.is_empty() {
-        return Err(CommandError {
-            message: "choose at least one section to include before generating a summary."
-                .to_string(),
-        });
-    }
+    let sections = match sections {
+        Some(chosen) if chosen.is_empty() => {
+            return Err(CommandError {
+                message: "choose at least one section to include before generating a \
+                          summary."
+                    .to_string(),
+            })
+        }
+        Some(chosen) => chosen,
+        None => stored_sections(&state.db)?,
+    };
 
     // Remembered before the work starts, so the tab comes back to the same ticks even if
     // the provider is down and the summary never arrives.

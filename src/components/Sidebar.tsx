@@ -25,6 +25,7 @@ interface LiveStatus {
   mic_peak: number;
   system_peak: number;
   has_audio: boolean;
+  has_mic_audio: boolean;
   silent_while_audio_playing: boolean;
   others_playing: string[];
   system_silent_seconds: number;
@@ -603,7 +604,14 @@ export function Sidebar({ mode, onModeChange, status, onRecorded, view, onViewCh
     );
   }
 
-  if (recording && live && !live.has_audio && !hardFault) {
+  // `has_audio` is the system tap alone, so on its own it says nothing about whether the
+  // recording is silent: in conversation mode the microphone can be capturing the whole
+  // meeting while the tap stays quiet, which is what a process tap does whenever the app
+  // it follows is not playing. Warning then told the user their recording would be silent
+  // while their own voice was reaching the file — and a warning that fires on a healthy
+  // recording is one they learn to ignore. The claim is only true when *neither* channel
+  // has produced anything.
+  if (recording && live && !live.has_audio && !live.has_mic_audio && !hardFault) {
     notices.push(
       <p className="bar-note" key="no-audio">
         No audio captured yet. If this stays empty, the recording will be silent.
