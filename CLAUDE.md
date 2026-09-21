@@ -441,6 +441,23 @@ repair existed are fixed by migration rather than regenerated — the text is al
 it needs no API call, no key, and no second upload of the transcript, and a regenerated
 summary would not be the same one.
 
+**A body whose words arrived in fragments is refused, not stored.** A summary is
+occasionally returned token-shredded — "the revenue cycle team" arriving as "the re
+venu e cycl e team", spaces landing on the boundaries the text was tokenised at. It is
+neither a refusal nor a truncation: the response is well-formed JSON matching the
+schema, so every check that reads `stop_reason` passes, and the body stores and renders
+looking authoritative. Unlike an escaped newline it **cannot be repaired**, because
+closing the gaps means deciding which of them were in the text to begin with and
+`in-ho use` cannot be told from a real hyphenation without guessing. So it is reported
+and the user presses again, which is the only thing that fixes it — and deliberately not
+retried automatically, for the reason a timeout is not: a second attempt is a second
+upload of the transcript and a second charge on the user's key, and §1's channel opens on
+an explicit press. Recognised by the share of one-letter words, which shredding leaves
+behind in bulk and prose does not, since only "a" and "I" stand alone; measured over the
+title, the body and the action items at once, because shredding hits all three and each
+is far too short to judge alone. A floor on the count and a minimum length sit under the
+share, so an initial or a "plan B" cannot convict a short summary.
+
 ### The model is a list, not a name
 
 Naming one Gemini model fails in both available directions, so Hearsay tries several in
