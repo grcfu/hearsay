@@ -1907,4 +1907,64 @@ mod tests {
 
         Summary::parse(&json).expect("a summary this good must not be thrown away");
     }
+
+    /// The two summaries one meeting produced, from the same model against the same
+    /// transcript: the first arrived shredded, and a second press produced the second.
+    ///
+    /// They are the reason the thresholds are where they are, and they are kept so that
+    /// tuning them cannot quietly stop catching the thing they were tuned against. Names
+    /// are replaced; every space the shredding left sits exactly where it fell.
+    const SHREDDED: &str = include_str!("../tests/fixtures/shredded_summary.md");
+    const CLEAN: &str = include_str!("../tests/fixtures/clean_summary.md");
+
+    #[test]
+    fn the_summary_that_arrived_shredded_is_still_recognised() {
+        assert!(
+            looks_shredded(SHREDDED),
+            "this is the body the guard was written for"
+        );
+    }
+
+    /// The same meeting, summarised again. A guard that refused this would cost the user
+    /// the good summary as well as the bad one.
+    #[test]
+    fn the_summary_that_arrived_intact_is_still_accepted() {
+        assert!(
+            !looks_shredded(CLEAN),
+            "this is what a working summary of the same conversation looks like"
+        );
+    }
+
+    /// Room on both sides of the threshold, so a small change to it does not silently
+    /// land on one of these.
+    #[test]
+    fn the_threshold_sits_well_clear_of_both() {
+        let share = |text: &str| {
+            let mut words = 0.0;
+            let mut stray = 0.0;
+            for word in text.split(|c: char| !c.is_alphabetic() && c != '\'' && c != '\u{2019}') {
+                let letters = word.chars().filter(|c| c.is_alphabetic()).count();
+                if letters == 0 {
+                    continue;
+                }
+                words += 1.0;
+                if letters == 1 && !matches!(word, "a" | "A" | "I") {
+                    stray += 1.0;
+                }
+            }
+            stray / words
+        };
+
+        assert!(
+            share(SHREDDED) > SHREDDED_SHARE * 2.0,
+            "the shredded body should clear the threshold by a wide margin, not squeak \
+             over it: {:.1}%",
+            share(SHREDDED) * 100.0
+        );
+        assert!(
+            share(CLEAN) < SHREDDED_SHARE / 2.0,
+            "and the clean one should sit far below it: {:.1}%",
+            share(CLEAN) * 100.0
+        );
+    }
 }
