@@ -406,20 +406,59 @@ is not even counted. Passes run after the recording stops, one at a time, as bef
 
 ## 8a. Summaries
 
-The prompt lives in `crates/hearsay-core/src/summary.rs` as one editable string. Its rules:
+The prompt lives in `crates/hearsay-core/src/summary.rs`, as a fixed frame with a
+swappable middle. Its rules:
 
-- **Bullets under headings, not paragraphs.** Two to four `##` sections, named after what
-  *this* conversation was about — not a fixed template. A recruiting session gets
-  "The role" and "How to apply"; a coffee chat gets "About Dana" and "Advice she gave".
-- **A closing `Worth remembering` section** for the details that are easy to lose: names,
-  roles, deadlines, numbers, and the personal things worth recalling next time. Omitted
-  when the transcript has none.
+- **Bullets under headings, not paragraphs.** The `Overview` section picks two to four
+  `##` headings named after what *this* conversation was about — not a fixed template. A
+  recruiting session gets "The role" and "How to apply"; a coffee chat gets "About Dana"
+  and "Advice she gave".
+- **A `Worth remembering` section** for the details that are easy to lose: names, roles,
+  deadlines, numbers, and the personal things worth recalling next time. Omitted when the
+  transcript has none.
 - **Action items are a separate schema field**, never a heading the model writes. Owner is
   an enum — `you` / `them` / `unassigned`. Never a guessed name.
 - **Nothing invented.** Undecided stays undecided; garbled stays out. A `[mic muted]` span
   is passed to the model and explicitly not to be speculated about, and so are the two
   spans a mode switch leaves: `[no microphone]`, which the model is told not to read as
   the recorder staying quiet, and `[system audio not captured]`.
+
+### What a summary contains is ticked before it is written
+
+The Summary tab offers a checkbox per section and the user picks before pressing. They
+never see prompt text: each section carries the paragraph that asks for it, in
+`Section::instruction`, so a label and the wording it stands for cannot drift apart.
+
+**The frame is not negotiable.** The preamble that establishes who the recorder and
+`Them` are, and the accuracy block above, sit either side of the ticked sections, and no
+combination of ticks can drop either. A test walks every combination to say so. A section
+that quietly dropped the preamble would attribute every line to the wrong person; one
+that dropped the marker rules would speculate about a muted span.
+
+**Two sections are the app's opinion, and say so.** `What I struggled with` and `How I
+did` assess the recorder rather than record what was said, which the rule above otherwise
+forbids. They are allowed because the user asked a direct question about their own
+recording, and they are marked as assessments wherever they are offered so a rating is
+never mistaken later for something somebody said.
+
+**An assessment may only judge what was recorded.** §8's rule that a gap must never become
+an assertion about somebody's behaviour binds hardest here: marking someone down for a
+stretch of `[no microphone]` would be rating them on silence that was never captured. The
+accuracy block says outright that an unrecorded stretch is not evidence in either
+direction.
+
+**One summary, not a version per section.** Ticking three boxes is one request and one
+`summary_md`, not three stored summaries — regenerating replaces what was there, as it
+always has. Each press is one upload of that transcript on the user's key, which is the
+reason "generate all of them" is not offered.
+
+**The selection is remembered**, in `preferences`, and saved before the request goes out
+so the tab returns to the same ticks when a provider is down. It is a preference about
+how someone likes their summaries, not a safety control — §4's rule that the recording
+mode is never persisted exists because a persisted mode could open a microphone nobody
+asked for, and a checkbox cannot. **Unticking everything is refused, not defaulted**, at
+both layers: substituting a summary the user did not ask for would hide the mistake.
+Ticking nothing new leaves today's summary exactly as it was.
 
 The recorder is addressed **by name**, set in Settings and stored in `preferences`
 (a preference, not a secret — it is written into every prompt, so it does not belong in
