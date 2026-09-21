@@ -90,6 +90,21 @@ const MIC_STALL_GRACE: f64 = 0.6;
 /// seconds is a device that is not coming back on its own.
 const MIC_LOST_AFTER: f64 = 3.0;
 
+/// How long the system tap may deliver nothing before the file stops waiting on it.
+///
+/// Unlike a microphone, a tap delivering nothing is **not evidence of a fault**: a
+/// process tap is silent — no buffers at all, not buffers of zeros — whenever the app it
+/// follows is quiet. That is every pause in the conversation. So this is not a fault
+/// threshold and nothing is reported when it trips; it only releases the microphone
+/// channel, which `Mixer::committable_frames` would otherwise hold back for as long as
+/// the other side stayed quiet.
+///
+/// Matched to [`MIC_STALL_GRACE`] for the same two reasons: comfortably longer than any
+/// buffer a CoreAudio device negotiates, so ordinary jitter never pads ahead of audio
+/// that was about to arrive and pushes it late; and comfortably inside
+/// `BACKLOG_SLACK_SECONDS`, so the wait is never paid for in evicted microphone audio.
+const SYSTEM_STALL_GRACE: f64 = 0.6;
+
 /// What the UI reads while a recording is running.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct RecordingStatus {
@@ -1246,6 +1261,26 @@ fn spawn_writer(
                     mic_stalled_seconds += tick;
                 } else {
                     mic_stalled_seconds = 0.0;
+                }
+
+                // A quiet tap must not be waited on either, and this is the one that
+                // fires in ordinary use. A process tap delivers no buffers at all while
+                // the app it follows is quiet, so the system channel stops growing at
+                // every pause in the conversation — and a frame is only committable once
+                // both sides of it exist. Left unpadded the file freezes through every
+                // silence, and once the microphone's backlog fills, the user's own voice
+                // is evicted frame for frame with nothing in the transcript to say so. A
+                // tap quiet for a whole meeting freezes the file at exactly the backlog
+                // cap and the rest of the recording is lost.
+                //
+                // Deliberately silent: this is not a fault and nothing is reported. A tap
+                // that has genuinely died is a separate verdict, and it needs the helper's
+                // corroboration that the target was actually playing — the padding here
+                // must not wait for that, because the audio is being evicted now.
+                if system_stalled_seconds >= SYSTEM_STALL_GRACE {
+                    if let Ok(mut mixer) = shared.mixer.lock() {
+                        mixer.pad_system_to_mic();
+                    }
                 }
 
                 // A microphone that has stopped delivering must not be waited on. The

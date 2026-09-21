@@ -532,10 +532,12 @@ impl Summary {
     }
 
     /// The full markdown to store, with action items appended as a section.
-    pub fn to_markdown(&self, speaker: Option<&str>) -> String {
+    pub fn to_markdown(&self, speaker: Option<&str>, sections: &[Section]) -> String {
         let speaker = speaker_or_default(speaker);
         let mut markdown = repair_escaped_newlines(self.summary_md.trim());
-        if self.action_items.is_empty() {
+        // The model fills the field whatever was ticked, because the schema requires it.
+        // Whether it is rendered is the user's choice.
+        if !sections.contains(&Section::ActionItems) || self.action_items.is_empty() {
             return markdown;
         }
         markdown.push_str("\n\n## Action items\n\n");
@@ -631,8 +633,18 @@ pub fn summarize(
     markers: &[(Marker, i64, i64)],
     models: &[&'static str],
     speaker: Option<&str>,
+    sections: &[Section],
     report: impl FnMut(RetryNotice),
 ) -> Result<Summarized> {
+    // Refused rather than quietly defaulted. The tab disables the button with nothing
+    // ticked, so reaching here means something is wrong upstream, and substituting a
+    // summary the user did not ask for would hide it.
+    if sections.is_empty() {
+        return Err(anyhow!(
+            "choose at least one section to include before generating a summary"
+        ));
+    }
+
     let speaker = speaker_or_default(speaker);
     let transcript = render_transcript(segments, markers, Some(speaker));
     if transcript.trim().is_empty() {
@@ -643,7 +655,7 @@ pub fn summarize(
     }
 
     let prompts = Prompts {
-        system: system_prompt(speaker),
+        system: system_prompt(speaker, sections),
         user: user_prompt(&transcript, speaker),
     };
 
@@ -954,12 +966,12 @@ fn schema() -> serde_json::Value {
     })
 }
 
-/// The instructions the model works from, with `{name}` standing in for the recorder.
+/// The opening of every prompt, whatever sections were asked for.
 ///
-/// Kept as one editable string rather than assembled from fragments: this is the file
-/// someone opens when the summaries are not shaped the way they want, and a prompt split
-/// across a dozen `push_str` calls is a prompt nobody edits.
-const SYSTEM_PROMPT: &str = "\
+/// Fixed, and not one of the things a section can change: it establishes who `{name}`
+/// and `Them` are in the transcript, and a section that quietly dropped that would have
+/// every line attributed to the wrong person.
+const PROMPT_PREAMBLE: &str = "\
 You summarise recordings for {name}, who was there and recorded them.
 
 In the transcript, `{name}` is them and `Them` is everyone else.
@@ -971,49 +983,179 @@ Write for someone who was in the room and wants to remember it — not for someo
 missed it. Leave out the greetings, the scheduling chatter, and anything that would be \
 obvious to a person who was there.
 
-## Shape
+Write `summary_md` as markdown. Each bullet is one fact, one line. Nest at most one \
+level deep. Use sentence case in headings. Keep it proportionate: a ten-minute call \
+needs a handful of bullets, not a report.
 
-Write `summary_md` as bullet points grouped under `##` headings. Not paragraphs.
+Write only the sections asked for below, in the order they are given, and nothing else. \
+Never write a heading you have nothing substantial to put under — leave the section out \
+instead of padding it.";
 
-Choose two to four headings that name what this particular conversation was actually \
-about. Do not reuse a fixed template. A recruiting session might want `The role` and \
-`How to apply`; a coffee chat might want `About Dana` and `Advice she gave`; a project \
-meeting might want `What we decided` and `Still open`. Name the heading after the thing \
-discussed, so the summary is skimmable months later. Never write a heading you have \
-nothing substantial to put under.
-
-Each bullet is one fact, one line. Nest at most one level deep.
-
-End with a `## Worth remembering` section: the small concrete details that are easy to \
-forget and useful later — names and roles, companies, deadlines and dates, numbers, \
-tools or links mentioned, and the personal details worth recalling next time, like where \
-someone studied or what they are working on. Omit the section entirely if the transcript \
-genuinely has none.
-
-Do not write an action items heading. Action items are a separate field and are rendered \
-on their own.
-
+/// The close of every prompt. Fixed for the reasons §8a and §8 give.
+///
+/// The marker rules are the load-bearing part. A stretch of `[no microphone]` is not
+/// {name} staying quiet, and a section that judges how they did must not mark them down
+/// for silence that was never recorded — §8's rule that a gap must never become an
+/// assertion about somebody's behaviour. Welded to every section, including the ones
+/// that are asked for an opinion.
+const PROMPT_ACCURACY: &str = "\
 ## Accuracy
 
 Only record what the transcript supports. If something was discussed without being \
-settled, say it was left open rather than inventing a resolution. Where the transcript is \
-too garbled to interpret, leave it out instead of guessing.
+settled, say it was left open rather than inventing a resolution. Where the transcript \
+is too garbled to interpret, leave it out instead of guessing.
 
-Action items are commitments someone actually made, not topics that were mentioned. \
-Attribute each to `you` (meaning {name}) or `them`, and use `unassigned` when nobody \
-clearly took it — never guess a name.
+Do not write an action items heading. Action items are a separate field and are \
+rendered on their own. Fill that field with the commitments someone actually made, not \
+topics that were mentioned. Attribute each to `you` (meaning {name}) or `them`, and use \
+`unassigned` when nobody clearly took it — never guess a name.
 
-A line reading `[mic muted]` means {name} deliberately muted their microphone. Their side \
-of the conversation is missing there. Do not speculate about what was said.
+A line reading `[mic muted]` means {name} deliberately muted their microphone. Their \
+side of the conversation is missing there. Do not speculate about what was said.
 
-`[no microphone]` means the recording was not capturing {name} at all for that stretch — \
-they may have been speaking, and none of it was recorded. Do not treat it as {name} \
+`[no microphone]` means the recording was not capturing {name} at all for that stretch \
+— they may have been speaking, and none of it was recorded. Do not treat it as {name} \
 staying quiet, and do not speculate about what they said. `[system audio not captured]` \
 is the same absence on the other side, for a second or so while the recording was \
 switched over.
 
-Use sentence case in headings. Keep it proportionate: a ten-minute call needs a handful \
-of bullets, not a report.";
+Where a section asks you to judge how {name} did, judge only what the transcript shows \
+them saying. A stretch they were not recorded for is not evidence about them, in either \
+direction.";
+
+/// One section a summary can be asked for.
+///
+/// The user ticks these in the Summary tab before generating; the wording behind each
+/// one lives here and is never shown to them. §8a's prompt was a single string because
+/// "a prompt split across a dozen `push_str` calls is a prompt nobody edits" — that
+/// still holds, so each section is one editable paragraph rather than a set of flags
+/// assembled into a sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Section {
+    /// What the conversation was about, under headings named after it. The default.
+    Overview,
+    /// Every question asked and the answer it got.
+    QuestionsAndAnswers,
+    /// The small details that are easy to lose. The default alongside `Overview`.
+    WorthRemembering,
+    /// Where it went badly for the recorder, and what to do differently.
+    Struggles,
+    /// How the recorder came across, assessed. For an interview.
+    Performance,
+    /// The commitments made. Rendered from the schema field, not written by the model.
+    ActionItems,
+}
+
+impl Section {
+    /// Every section, in the order they are offered and the order they render in.
+    pub const ALL: &'static [Section] = &[
+        Section::Overview,
+        Section::QuestionsAndAnswers,
+        Section::WorthRemembering,
+        Section::Struggles,
+        Section::Performance,
+        Section::ActionItems,
+    ];
+
+    /// What a summary contains when nothing has been ticked — today's summary exactly,
+    /// so someone who never opens the checkboxes sees no change.
+    pub fn defaults() -> Vec<Section> {
+        vec![
+            Section::Overview,
+            Section::WorthRemembering,
+            Section::ActionItems,
+        ]
+    }
+
+    /// The stable name used over IPC and in the stored preference. Never shown.
+    pub fn id(self) -> &'static str {
+        match self {
+            Section::Overview => "overview",
+            Section::QuestionsAndAnswers => "questions_and_answers",
+            Section::WorthRemembering => "worth_remembering",
+            Section::Struggles => "struggles",
+            Section::Performance => "performance",
+            Section::ActionItems => "action_items",
+        }
+    }
+
+    /// The checkbox label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::Overview => "Overview",
+            Section::QuestionsAndAnswers => "Questions and answers",
+            Section::WorthRemembering => "Worth remembering",
+            Section::Struggles => "What I struggled with",
+            Section::Performance => "How I did",
+            Section::ActionItems => "Action items",
+        }
+    }
+
+    /// One line under the label, saying what ticking it gets you.
+    pub fn description(self) -> &'static str {
+        match self {
+            Section::Overview => "What the conversation was about",
+            Section::QuestionsAndAnswers => "Every question asked, and the answer it got",
+            Section::WorthRemembering => "Names, dates, numbers and details worth keeping",
+            Section::Struggles => "Where it went badly, and what to do differently",
+            Section::Performance => "How you came across, assessed — for an interview",
+            Section::ActionItems => "What was committed to, and by whom",
+        }
+    }
+
+    /// Whether this section is the app's judgement rather than a record of what was said.
+    ///
+    /// Surfaced next to the checkbox and beside the rendered section. §8a's rule is that
+    /// nothing is invented, and these two sections are the exception that proves it: an
+    /// assessment is not in the transcript by definition. It must never be mistaken
+    /// later for something somebody actually said.
+    pub fn is_opinion(self) -> bool {
+        matches!(self, Section::Struggles | Section::Performance)
+    }
+
+    /// The paragraph added to the prompt, or `None` for a section the model is not asked
+    /// to write.
+    ///
+    /// `ActionItems` is `None`: §8a keeps commitments in their own schema field, never a
+    /// heading the model writes, so ticking it changes what `to_markdown` renders rather
+    /// than what the model is told.
+    fn instruction(self) -> Option<&'static str> {
+        Some(match self {
+            Section::Overview => "\
+Instead of a single heading, choose two to four `##` headings that name what this \
+particular conversation was actually about, and put bullets under them. Do not reuse a \
+fixed template. A recruiting session might want `The role` and `How to apply`; a coffee \
+chat might want `About Dana` and `Advice she gave`; a project meeting might want `What \
+we decided` and `Still open`. Name the heading after the thing discussed, so the summary \
+is skimmable months later.",
+            Section::QuestionsAndAnswers => "\
+Under a `## Questions and answers` heading, list every question that was asked and the \
+answer it got, in the order they came up — one bullet per exchange, the question in bold \
+and then the answer. Include both the questions {name} asked and the questions asked of \
+them. Where a question was asked and never answered, say so rather than leaving it out.",
+            Section::WorthRemembering => "\
+Under a `## Worth remembering` heading, list the small concrete details that are easy to \
+forget and useful later: names and roles, companies, deadlines and dates, numbers, tools \
+or links mentioned, and the personal details worth recalling next time, like where \
+someone studied or what they are working on.",
+            Section::Struggles => "\
+Under a `## What I struggled with` heading, say where {name} had difficulty and what \
+they might do differently. Point at what they actually said — a question they could not \
+answer, an explanation that did not land, a point conceded too quickly, a place they \
+talked past someone. This is your assessment rather than a record of what was said, so \
+ground every point in something in the transcript. If they did not visibly struggle, say \
+so rather than inventing something to fill the section.",
+            Section::Performance => "\
+Under a `## How I did` heading, assess how {name} came across, as an interviewer would. \
+Cover what they did well, what weakened them, and give an overall verdict. This is your \
+opinion, not something the transcript states, so ground every point in something they \
+actually said. Be straight with them — a rating that flatters is no use. Where the \
+recording is too thin to judge, say so rather than rating them anyway.",
+            Section::ActionItems => return None,
+        })
+    }
+}
 
 /// The default label for the recorder when no name has been set.
 pub const DEFAULT_SPEAKER: &str = "You";
@@ -1026,8 +1168,36 @@ pub(crate) fn speaker_or_default(speaker: Option<&str>) -> &str {
     }
 }
 
-fn system_prompt(speaker: &str) -> String {
-    SYSTEM_PROMPT.replace("{name}", speaker)
+/// Assembles the instructions for one pass from the sections that were ticked.
+///
+/// A fixed frame with a swappable middle: the preamble that says who is who and the
+/// accuracy rules that §8 and §8a make non-negotiable sit either side of the sections,
+/// and no combination of ticks can drop either. `{name}` is substituted last, across the
+/// whole assembly, so a section's own paragraph can use it too.
+fn system_prompt(speaker: &str, sections: &[Section]) -> String {
+    let mut prompt = String::from(PROMPT_PREAMBLE);
+    prompt.push_str("\n\n## Sections\n\n");
+
+    let mut asked = 0;
+    for section in sections {
+        if let Some(instruction) = section.instruction() {
+            prompt.push_str(instruction);
+            prompt.push_str("\n\n");
+            asked += 1;
+        }
+    }
+
+    // Only `ActionItems` was ticked, which the model does not write. Say so rather than
+    // leaving the section list empty, which reads as an instruction gone missing.
+    if asked == 0 {
+        prompt.push_str(
+            "No prose sections were asked for. Leave `summary_md` empty and fill only \
+             the action items.\n\n",
+        );
+    }
+
+    prompt.push_str(PROMPT_ACCURACY);
+    prompt.replace("{name}", speaker)
 }
 
 /// The user turn. Separate from the system prompt so the transcript is clearly data.
@@ -1413,7 +1583,7 @@ mod tests {
             action_items: Vec::new(),
         };
 
-        let markdown = summary.to_markdown(None);
+        let markdown = summary.to_markdown(None, &Section::defaults());
         assert_eq!(
             markdown, "## Logistics\n\n* Twelve weeks\n* In San Francisco",
             "the escapes should have become line breaks"
@@ -1436,7 +1606,7 @@ mod tests {
         };
 
         assert_eq!(
-            summary.to_markdown(None),
+            summary.to_markdown(None, &Section::defaults()),
             spoken.trim(),
             "a well-formed body must survive untouched"
         );
@@ -1604,10 +1774,10 @@ mod tests {
     /// when a name is set means the plumbing broke.
     #[test]
     fn the_prompt_addresses_the_recorder_by_name() {
-        let prompt = system_prompt("Grace");
+        let prompt = system_prompt("Grace", &Section::defaults());
         assert!(prompt.contains("summarise recordings for Grace"));
         assert!(!prompt.contains("{name}"), "a placeholder survived: {prompt}");
-        assert!(system_prompt(DEFAULT_SPEAKER).contains("recordings for You"));
+        assert!(system_prompt(DEFAULT_SPEAKER, &Section::defaults()).contains("recordings for You"));
     }
 
     #[test]
@@ -1627,8 +1797,8 @@ mod tests {
                 owner: "you".into(),
             }],
         };
-        assert!(summary.to_markdown(Some("Grace")).contains("**Grace** — Send the deck"));
-        assert!(summary.to_markdown(None).contains("**You** — Send the deck"));
+        assert!(summary.to_markdown(Some("Grace"), &Section::defaults()).contains("**Grace** — Send the deck"));
+        assert!(summary.to_markdown(None, &Section::defaults()).contains("**You** — Send the deck"));
     }
 
     #[test]
@@ -1758,7 +1928,7 @@ mod tests {
             ],
         };
 
-        let markdown = summary.to_markdown(Some("Grace"));
+        let markdown = summary.to_markdown(Some("Grace"), &Section::defaults());
         assert!(markdown.contains("## Action items"));
         assert!(markdown.contains("- **Grace** — Draft the rollout plan"));
         assert!(markdown.contains("- **Unassigned** — Confirm the freeze window"));
@@ -1771,7 +1941,7 @@ mod tests {
             summary_md: "Nothing was decided.".into(),
             action_items: vec![],
         };
-        assert!(!summary.to_markdown(Some("Grace")).contains("Action items"));
+        assert!(!summary.to_markdown(Some("Grace"), &Section::defaults()).contains("Action items"));
     }
 
     #[test]
@@ -1974,6 +2144,117 @@ mod tests {
             share(CLEAN) < SHREDDED_SHARE / 2.0,
             "and the clean one should sit far below it: {:.1}%",
             share(CLEAN) * 100.0
+        );
+    }
+
+    /// Ticking nothing changes nothing: the default set is what the app produced before
+    /// the checkboxes existed.
+    #[test]
+    fn the_defaults_are_todays_summary() {
+        let prompt = system_prompt("Grace", &Section::defaults());
+        assert!(
+            prompt.contains("choose two to four `##` headings"),
+            "the overview section should be on by default"
+        );
+        assert!(
+            prompt.contains("## Worth remembering"),
+            "and so should worth remembering"
+        );
+        assert!(
+            Section::defaults().contains(&Section::ActionItems),
+            "action items rendered before the checkboxes existed and must keep rendering"
+        );
+    }
+
+    /// Only what was ticked, and the frame around it.
+    #[test]
+    fn a_section_is_in_the_prompt_only_when_it_is_ticked() {
+        let prompt = system_prompt("Grace", &[Section::QuestionsAndAnswers]);
+        assert!(prompt.contains("## Questions and answers"));
+        assert!(
+            !prompt.contains("## Worth remembering"),
+            "an unticked section must not be asked for: {prompt}"
+        );
+        assert!(
+            !prompt.contains("choose two to four"),
+            "nor the overview"
+        );
+    }
+
+    /// §8 and §8a: no combination of ticks can drop the rules that keep a gap from
+    /// becoming an assertion about somebody.
+    #[test]
+    fn the_accuracy_rules_survive_every_combination() {
+        for sections in [
+            Section::defaults(),
+            vec![Section::Performance],
+            vec![Section::ActionItems],
+            Section::ALL.to_vec(),
+        ] {
+            let prompt = system_prompt("Grace", &sections);
+            assert!(
+                prompt.contains("[no microphone]") && prompt.contains("Do not speculate"),
+                "the marker rules went missing for {sections:?}"
+            );
+            assert!(
+                prompt.contains("Only record what the transcript supports"),
+                "the accuracy block went missing for {sections:?}"
+            );
+            assert!(
+                prompt.contains("`Them` is everyone else"),
+                "the preamble went missing for {sections:?}"
+            );
+            assert!(!prompt.contains("{name}"), "a placeholder survived for {sections:?}");
+        }
+    }
+
+    /// An assessment must still be anchored to what was recorded — marking someone down
+    /// for a stretch their microphone was not open for is §8's gap-as-assertion.
+    #[test]
+    fn a_section_that_judges_is_told_what_it_may_judge_on() {
+        let prompt = system_prompt("Grace", &[Section::Performance]);
+        assert!(
+            prompt.contains("not evidence about them"),
+            "an unrecorded stretch must not count against them: {prompt}"
+        );
+        assert!(Section::Performance.is_opinion());
+        assert!(!Section::Overview.is_opinion());
+    }
+
+    /// Action items are a schema field, so the model is never asked to write them —
+    /// ticking the box alone leaves it with no prose to produce, and it is told that
+    /// rather than handed an empty list of sections.
+    #[test]
+    fn action_items_alone_asks_for_no_prose() {
+        let prompt = system_prompt("Grace", &[Section::ActionItems]);
+        assert!(prompt.contains("Leave `summary_md` empty"));
+        assert!(
+            !prompt.contains("Do not write an action items heading")
+                || prompt.contains("separate field"),
+            "the schema rule stays in the accuracy block either way"
+        );
+    }
+
+    /// The field is filled whatever was ticked; whether it renders is the user's call.
+    #[test]
+    fn unticking_action_items_leaves_them_out_of_the_markdown() {
+        let summary = Summary {
+            title: "Sync".to_string(),
+            summary_md: "## What we decided\n* Ship on Friday".to_string(),
+            action_items: vec![ActionItem {
+                text: "Send the deck".to_string(),
+                owner: "you".to_string(),
+            }],
+        };
+
+        assert!(summary
+            .to_markdown(Some("Grace"), &[Section::Overview, Section::ActionItems])
+            .contains("Send the deck"));
+        assert!(
+            !summary
+                .to_markdown(Some("Grace"), &[Section::Overview])
+                .contains("Send the deck"),
+            "unticked action items must not be rendered"
         );
     }
 }

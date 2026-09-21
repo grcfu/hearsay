@@ -286,6 +286,37 @@ impl Mixer {
         missing
     }
 
+    /// Fills the system channel with zeros up to the microphone's length, and returns how
+    /// many frames that took.
+    ///
+    /// The mirror of [`Mixer::pad_mic_to_system`], and the commoner of the two by far. A
+    /// process tap delivers **no buffers at all** while the app it follows is quiet — that
+    /// is ordinary behaviour, not a fault — so the system queue stops growing every time
+    /// the other side stops talking. [`Mixer::committable_frames`] waits for both sides of
+    /// every frame, so without this the file stops growing through every pause in the
+    /// conversation, and a second later the microphone's backlog reaches `max_backlog` and
+    /// the user's own voice is evicted frame for frame. A tap that stays quiet for the
+    /// whole meeting freezes the file at exactly `max_backlog` and the rest of the meeting
+    /// is lost, with no marker in the transcript to say it happened.
+    ///
+    /// As on the microphone side, the zeros go in **at the position the missing audio
+    /// would have occupied**, so audio captured after the tap speaks up again lands where
+    /// it belongs rather than sliding forward over the silence. Silence is also the
+    /// truthful content here: nothing was playing, so zeros are what was captured.
+    ///
+    /// The microphone is the reference because it is the channel still being fed at the
+    /// wall-clock rate. With no microphone open there is nothing to measure against and
+    /// nothing to release, so this does nothing.
+    pub fn pad_system_to_mic(&mut self) -> usize {
+        if self.channels <= 1 || !self.mic_present {
+            return 0;
+        }
+        let target = self.mic.len().min(self.max_backlog);
+        let missing = target.saturating_sub(self.system.len());
+        self.system.extend(std::iter::repeat(0.0).take(missing));
+        missing
+    }
+
     /// Zeroes everything the microphone channel is still holding.
     ///
     /// This is the retroactive scrub. Audio captured within the last
@@ -572,6 +603,56 @@ mod tests {
             mixer.committable_frames(),
             300,
             "padding must release the system audio the dead microphone was holding back"
+        );
+    }
+
+    /// The mirror, and the one that actually cost a meeting. A process tap delivers no
+    /// buffers at all while the app it follows is quiet, so an untouched system queue is
+    /// the ordinary case rather than a fault — and it froze the file through every pause.
+    #[test]
+    fn a_quiet_tap_freezes_the_microphone_channel_too() {
+        let mut mixer = Mixer::with_delay(1_000, 2, 100);
+        mixer.push(Channel::Mic, &vec![0.5; 400]);
+        mixer.push(Channel::System, &vec![0.3; 200]);
+
+        assert_eq!(mixer.committable_frames(), 100);
+
+        assert_eq!(mixer.pad_system_to_mic(), 200);
+        assert_eq!(
+            mixer.committable_frames(),
+            300,
+            "padding must release the microphone audio the quiet tap was holding back"
+        );
+    }
+
+    /// What a tap that never speaks up does to a whole recording. Before the padding the
+    /// file stopped at exactly the backlog cap and the rest of the meeting was evicted
+    /// frame for frame, with nothing in the transcript to say it had happened.
+    #[test]
+    fn a_tap_that_never_delivers_does_not_cap_the_recording_at_the_backlog() {
+        let delay = 100;
+        let mut mixer = Mixer::with_delay(1_000, 2, delay);
+
+        // Ten seconds of microphone at 1 kHz, a second at a time, with the tap silent
+        // throughout — and the writer committing whatever it is allowed to, as it would.
+        let mut committed = 0;
+        for _ in 0..10 {
+            mixer.push(Channel::Mic, &vec![0.5; 1_000]);
+            mixer.pad_system_to_mic();
+            let ready = mixer.committable_frames();
+            mixer.take(ready);
+            committed += ready;
+        }
+
+        assert_eq!(
+            mixer.dropped_frames(),
+            0,
+            "no microphone audio may be evicted just because nothing was playing"
+        );
+        assert_eq!(
+            committed,
+            10_000 - delay,
+            "the file must track the microphone, not stop at the backlog cap"
         );
     }
 

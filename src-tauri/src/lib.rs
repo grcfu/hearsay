@@ -80,6 +80,7 @@ pub fn run() {
             commands::settings::settings,
             commands::settings::save_api_key,
             commands::settings::set_speaker_name,
+            commands::summary::summary_sections,
             commands::settings::clear_api_key,
             commands::settings::save_gemini_key,
             commands::settings::clear_gemini_key,
