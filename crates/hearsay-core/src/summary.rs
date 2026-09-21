@@ -449,6 +449,57 @@ fn repair_escaped_newlines(text: &str) -> String {
     text.replace("\\r\\n", "\n").replace("\\n", "\n")
 }
 
+/// How much of a body has to be loose single letters before it is called shredded.
+///
+/// Measured over this app's own stored summaries: the clean ones sit at zero, and the
+/// one that arrived shredded at 11.5%. Four per cent is well clear of both.
+const SHREDDED_SHARE: f64 = 0.04;
+
+/// Below this many words a share means nothing — three fragments in a two-line summary
+/// would clear any threshold worth setting.
+const SHREDDED_MIN_WORDS: usize = 40;
+
+/// And a floor on the count itself, so a summary that genuinely says "plan B" and names
+/// a "J. Smith" cannot be refused for it.
+const SHREDDED_MIN_STRAY: usize = 5;
+
+/// Whether the model's prose came back with its words broken into fragments.
+///
+/// A summary is occasionally returned token-shredded: "the revenue cycle team" arrives as
+/// "the re venu e cycl e team", spaces landing on the boundaries the text was tokenised
+/// at. It is not a refusal and not a truncation — the response is well-formed JSON that
+/// matches the schema, so every check that reads `stop_reason` passes and the body stores
+/// and renders as though it were fine.
+///
+/// It cannot be repaired. Closing the gaps needs a judgement about which were in the text
+/// to begin with, and "in-ho use" is indistinguishable from a real hyphenation without
+/// guessing — §8a's rule is that garbled output is reported rather than silently
+/// rewritten, which is why `repair_escaped_newlines` is a repair and this is not.
+///
+/// Recognised by the share of one-letter words, which shredding leaves behind in bulk and
+/// prose does not: only "a" and "I" are words on their own.
+fn looks_shredded(text: &str) -> bool {
+    let mut words = 0usize;
+    let mut stray = 0usize;
+
+    // Apostrophes are held inside words, so a possessive does not shed an "s" that the
+    // count would read as a fragment.
+    for word in text.split(|c: char| !c.is_alphabetic() && c != '\'' && c != '\u{2019}') {
+        let letters = word.chars().filter(|c| c.is_alphabetic()).count();
+        if letters == 0 {
+            continue;
+        }
+        words += 1;
+        if letters == 1 && !matches!(word.trim_matches(['\'', '\u{2019}']), "a" | "A" | "I") {
+            stray += 1;
+        }
+    }
+
+    words >= SHREDDED_MIN_WORDS
+        && stray >= SHREDDED_MIN_STRAY
+        && (stray as f64) / (words as f64) >= SHREDDED_SHARE
+}
+
 impl Summary {
     /// Decodes one provider's answer into a summary.
     ///
@@ -458,7 +509,26 @@ impl Summary {
     /// summary belongs here rather than in either of them: a body is no more trustworthy
     /// for having arrived from one provider than the other.
     pub fn parse(text: &str) -> Result<Self> {
-        Ok(serde_json::from_str::<Self>(text)?)
+        let summary: Self = serde_json::from_str(text)?;
+
+        // Measured over everything the model wrote at once. The fragments are spread
+        // across all three fields — the body shredded and the action items with it — and
+        // a title or a single item is far too short to judge on its own.
+        let prose = std::iter::once(summary.title.as_str())
+            .chain(std::iter::once(summary.summary_md.as_str()))
+            .chain(summary.action_items.iter().map(|item| item.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        if looks_shredded(&prose) {
+            return Err(anyhow!(
+                "the summary came back garbled — its words are broken into fragments. \
+                 Nothing was saved and the transcript and audio are untouched. Summarise \
+                 again to ask for another."
+            ));
+        }
+
+        Ok(summary)
     }
 
     /// The full markdown to store, with action items appended as a section.
@@ -1715,5 +1785,126 @@ mod tests {
         assert_eq!(summary.title, "Q3 planning");
         assert_eq!(summary.action_items.len(), 1);
         assert_eq!(summary.action_items[0].owner, "them");
+    }
+
+    /// Enough clean prose to be judged, with nothing that reads as a fragment.
+    fn clean_prose() -> String {
+        "The internship runs for twelve weeks in San Francisco, and interns are placed \
+         on the core product team so they can ship features to production rather than \
+         work on a project that is thrown away at the end of the summer. The stack is \
+         Node on the back end and React with TypeScript on the front."
+            .to_string()
+    }
+
+    /// The failure this guard exists for: well-formed JSON, matching the schema, whose
+    /// prose has been broken along its token boundaries.
+    #[test]
+    fn a_body_whose_words_arrived_in_fragments_is_refused() {
+        let body = "## The role and team\n* Lin da leads the re venu e cycl e area , whi \
+                    ch hel ps hosp ital s aut omat e documentation to cle ar ins uran ce \
+                    and bi llin g clai ms . The tea m is curr entl y spli ttin g int o tw \
+                    o: one fo cus ing on the co re pro duc t and one dev elop ing a ne w \
+                    cla ims-audi tin g pro duc t.";
+        assert!(looks_shredded(body), "fragments this dense are not prose");
+
+        let json = serde_json::json!({
+            "title": "Meet and greet",
+            "summary_md": body,
+            "action_items": [],
+        })
+        .to_string();
+
+        let error = Summary::parse(&json).expect_err("a shredded body must not be stored");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("garbled") && message.contains("fragments"),
+            "the refusal should say what is wrong with it: {message}"
+        );
+        assert!(
+            message.contains("untouched"),
+            "and that nothing was lost: {message}"
+        );
+    }
+
+    /// The guard must not fire on the summaries it sits in front of every day.
+    #[test]
+    fn ordinary_prose_is_left_alone() {
+        assert!(!looks_shredded(&clean_prose()));
+
+        let json = serde_json::json!({
+            "title": "The internship",
+            "summary_md": clean_prose(),
+            "action_items": [{ "text": "Ask about the start date", "owner": "you" }],
+        })
+        .to_string();
+
+        Summary::parse(&json).expect("a clean summary must decode");
+    }
+
+    /// A single letter is a word in its own right often enough — an initial, a named
+    /// option — that a couple of them cannot be the whole signal.
+    #[test]
+    fn a_few_genuine_single_letters_are_not_shredding() {
+        let prose = format!("{} Plan B was raised by J. Smith, alongside option C.", clean_prose());
+        assert!(
+            !looks_shredded(&prose),
+            "initials and named options are ordinary prose"
+        );
+    }
+
+    /// A share over a handful of words means nothing, so a short body is not judged at
+    /// all rather than judged badly.
+    #[test]
+    fn a_body_too_short_to_judge_is_not_refused() {
+        assert!(
+            !looks_shredded("A b c d e f g h."),
+            "eight words cannot establish that anything is wrong"
+        );
+    }
+
+    /// The items are measured with the body rather than on their own.
+    ///
+    /// Shredding hits the whole response at once, and every field of it is too short to
+    /// convict alone — this body would not be judged by itself, because a share over
+    /// thirty words establishes nothing.
+    #[test]
+    fn shredded_action_items_are_weighed_with_the_body() {
+        let body = "## The role\n* Lin da leads the re venu e cycl e area , whi ch hel ps \
+                    hosp ital s aut omat e documentation to cle ar clai ms .";
+        assert!(
+            !looks_shredded(body),
+            "too short to judge on its own: that is the point of this test"
+        );
+
+        let json = serde_json::json!({
+            "title": "Meet and greet",
+            "summary_md": body,
+            "action_items": [
+                { "text": "As k Amb er abou t the pos sibi lity of a sum mer int erns hip \
+                           inst ead of a spr ing place ment dur ing the upc omin g call",
+                  "owner": "you" },
+            ],
+        })
+        .to_string();
+
+        Summary::parse(&json)
+            .expect_err("the body and the items together are plainly shredded");
+    }
+
+    /// And the items cannot drag a real summary down with them. Two fragmented lines
+    /// under a clean body stay below the floor, because a handful of loose letters is
+    /// not enough to call a summary garbled.
+    #[test]
+    fn a_clean_body_survives_a_couple_of_ragged_items() {
+        let json = serde_json::json!({
+            "title": "The internship",
+            "summary_md": clean_prose(),
+            "action_items": [
+                { "text": "Ke ep Lin da upda ted on the off er", "owner": "you" },
+            ],
+        })
+        .to_string();
+
+        Summary::parse(&json).expect("a summary this good must not be thrown away");
     }
 }
