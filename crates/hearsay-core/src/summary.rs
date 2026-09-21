@@ -450,6 +450,17 @@ fn repair_escaped_newlines(text: &str) -> String {
 }
 
 impl Summary {
+    /// Decodes one provider's answer into a summary.
+    ///
+    /// Both providers are asked for the same JSON against the same schema, so what comes
+    /// back is the same shape however differently it was wrapped, and only the two
+    /// `summarize_*` functions know how to unwrap it. Everything that judges the decoded
+    /// summary belongs here rather than in either of them: a body is no more trustworthy
+    /// for having arrived from one provider than the other.
+    pub fn parse(text: &str) -> Result<Self> {
+        Ok(serde_json::from_str::<Self>(text)?)
+    }
+
     /// The full markdown to store, with action items appended as a section.
     pub fn to_markdown(&self, speaker: Option<&str>) -> String {
         let speaker = speaker_or_default(speaker);
@@ -667,8 +678,7 @@ fn summarize_anthropic(transcript: &str, model: &str, speaker: &str) -> Result<S
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| anyhow!("the model returned no summary text"))?;
 
-    serde_json::from_str::<Summary>(text)
-        .context("the model's summary did not match the expected shape")
+    Summary::parse(text).context("the model's summary did not match the expected shape")
 }
 
 /// The same job against Google's Gemini API.
@@ -804,8 +814,7 @@ fn summarize_gemini_once(
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| anyhow!("Gemini returned no summary text"))?;
 
-    serde_json::from_str::<Summary>(text)
-        .context("Gemini's summary did not match the expected shape")
+    Summary::parse(text).context("Gemini's summary did not match the expected shape")
 }
 
 /// The same fields as [`schema`], in the dialect Gemini accepts.
