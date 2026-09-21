@@ -615,6 +615,17 @@ pub struct Summarized {
     pub model: &'static str,
 }
 
+/// Everything the model is told, assembled once for a pass.
+///
+/// Built before a provider is chosen, because neither provider changes a word of it —
+/// they differ only in where the two strings are posted. Built once rather than per
+/// attempt, so a retry and a walk down the model list cannot send subtly different
+/// instructions than the attempt before them.
+struct Prompts {
+    system: String,
+    user: String,
+}
+
 pub fn summarize(
     segments: &[Segment],
     markers: &[(Marker, i64, i64)],
@@ -631,22 +642,23 @@ pub fn summarize(
         ));
     }
 
+    let prompts = Prompts {
+        system: system_prompt(speaker),
+        user: user_prompt(&transcript, speaker),
+    };
+
     match Provider::current() {
         Provider::Anthropic => {
-            across_models(models, report, |model| {
-                summarize_anthropic(&transcript, model, speaker)
-            })
+            across_models(models, report, |model| summarize_anthropic(&prompts, model))
         }
         Provider::Gemini => {
-            across_models(models, report, |model| {
-                summarize_gemini(&transcript, model, speaker)
-            })
+            across_models(models, report, |model| summarize_gemini(&prompts, model))
         }
     }
     .map(|(summary, model)| Summarized { summary, model })
 }
 
-fn summarize_anthropic(transcript: &str, model: &str, speaker: &str) -> Result<Summary> {
+fn summarize_anthropic(prompts: &Prompts, model: &str) -> Result<Summary> {
     let key = secrets::api_key()?.ok_or_else(|| {
         anyhow!(
             "no Anthropic API key is set. Add one in settings — everything else in \
@@ -659,7 +671,7 @@ fn summarize_anthropic(transcript: &str, model: &str, speaker: &str) -> Result<S
         "max_tokens": MAX_TOKENS,
         // Ask the API to fall back rather than return a refusal.
         "fallbacks": "default",
-        "system": system_prompt(speaker),
+        "system": &prompts.system,
         // A JSON schema instead of asking for markdown and parsing it back out: the
         // title and the action items arrive as separate fields rather than as headings
         // this code would have to find.
@@ -671,7 +683,7 @@ fn summarize_anthropic(transcript: &str, model: &str, speaker: &str) -> Result<S
         },
         "messages": [{
             "role": "user",
-            "content": user_prompt(transcript, speaker),
+            "content": &prompts.user,
         }],
     });
 
@@ -756,16 +768,13 @@ fn summarize_anthropic(transcript: &str, model: &str, speaker: &str) -> Result<S
 /// A different shape entirely — the schema lives in `generationConfig.responseSchema`,
 /// the system prompt in `systemInstruction`, and the answer comes back nested under
 /// `candidates`. Only this function knows any of that.
-fn summarize_gemini(transcript: &str, model: &str, speaker: &str) -> Result<Summary> {
-    across_thinking_dialects(|thinking| {
-        summarize_gemini_once(transcript, model, speaker, thinking)
-    })
+fn summarize_gemini(prompts: &Prompts, model: &str) -> Result<Summary> {
+    across_thinking_dialects(|thinking| summarize_gemini_once(prompts, model, thinking))
 }
 
 fn summarize_gemini_once(
-    transcript: &str,
+    prompts: &Prompts,
     model: &str,
-    speaker: &str,
     thinking: Option<&serde_json::Value>,
 ) -> Result<Summary> {
     let key = secrets::gemini_key()?.ok_or_else(|| {
@@ -789,10 +798,10 @@ fn summarize_gemini_once(
     }
 
     let request = serde_json::json!({
-        "systemInstruction": { "parts": [{ "text": system_prompt(speaker) }] },
+        "systemInstruction": { "parts": [{ "text": &prompts.system }] },
         "contents": [{
             "role": "user",
-            "parts": [{ "text": user_prompt(transcript, speaker) }],
+            "parts": [{ "text": &prompts.user }],
         }],
         "generationConfig": generation_config,
     });
