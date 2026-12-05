@@ -23,6 +23,7 @@ import type {
   CaptureSpan,
   MuteSpan,
   ReclaimedAudio,
+  SectionChoice,
   Segment,
   Settings,
 } from "../types";
@@ -617,6 +618,43 @@ function TranscriptionProgress({
   );
 }
 
+/// The checkboxes that decide what a summary contains.
+///
+/// Labels and wording come from Rust rather than being repeated here: each section's
+/// paragraph and its label live together, so one cannot be changed without the other
+/// being in front of you.
+function SectionPicker({
+  choices,
+  onToggle,
+  disabled,
+}: {
+  choices: SectionChoice[];
+  onToggle: (id: string) => void;
+  disabled: boolean;
+}) {
+  return (
+    <div className="sections">
+      {choices.map((choice) => (
+        <label className="section-pick" key={choice.id}>
+          <input
+            type="checkbox"
+            checked={choice.selected}
+            disabled={disabled}
+            onChange={() => onToggle(choice.id)}
+          />
+          <span className="section-pick-text">
+            <span className="section-pick-label">
+              {choice.label}
+              {choice.is_opinion ? <span className="section-tag">assessment</span> : null}
+            </span>
+            <span className="small muted">{choice.description}</span>
+          </span>
+        </label>
+      ))}
+    </div>
+  );
+}
+
 function SummaryTab({
   event,
   segmentCount,
@@ -637,12 +675,46 @@ function SummaryTab({
   onStop: () => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const [choices, setChoices] = useState<SectionChoice[] | null>(null);
+  const [picking, setPicking] = useState(false);
+
+  // The ticks are a preference, so they are loaded once rather than per recording.
+  useEffect(() => {
+    let live = true;
+    invoke<SectionChoice[]>("summary_sections")
+      .then((loaded) => {
+        if (live) setChoices(loaded);
+      })
+      .catch(() => {
+        // Not worth an error banner: the defaults are applied in Rust either way, and a
+        // summary can still be written.
+        if (live) setChoices(null);
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  const toggle = (id: string) =>
+    setChoices((current) =>
+      current
+        ? current.map((choice) =>
+            choice.id === id ? { ...choice, selected: !choice.selected } : choice,
+          )
+        : current,
+    );
+
+  // `null` says the tab has no opinion and Rust should use the stored selection. An
+  // empty array says the user unticked everything, which is refused. They are not the
+  // same thing and the command distinguishes them.
+  const chosen = choices?.filter((choice) => choice.selected).map((c) => c.id) ?? null;
+  const nothingTicked = chosen !== null && chosen.length === 0;
 
   const generate = async () => {
     onError(null);
     onStart();
     try {
-      await invoke("generate_summary", { eventId: event.id });
+      await invoke("generate_summary", { eventId: event.id, sections: chosen });
     } catch (problem) {
       // The pass never started, so nothing will arrive to end it. Clear it here or the
       // elapsed time counts up against a request that was never sent.
@@ -685,14 +757,42 @@ function SummaryTab({
             >
               {copied ? "Copied" : "Copy summary"}
             </button>
-            <button type="button" className="button" onClick={generate} disabled={running}>
+            <button
+              type="button"
+              className="button"
+              onClick={generate}
+              disabled={running || nothingTicked}
+            >
               {running ? "Regenerating…" : "Regenerate"}
             </button>
+            {choices ? (
+              <button
+                type="button"
+                className="button quiet"
+                onClick={() => setPicking((open) => !open)}
+                aria-expanded={picking}
+              >
+                {picking ? "Done" : "Change what's included"}
+              </button>
+            ) : null}
             <span className="small muted">
               Pastes with formatting into Docs, and as markdown into a text editor.
               {event.model_used ? ` Last written by ${event.model_used}.` : ""}
             </span>
           </div>
+          {/* Behind a press, so a finished summary is read without a row of checkboxes
+              over it. They only matter at the moment of asking for another one. */}
+          {picking && choices ? (
+            <div className="panel" style={{ marginTop: "var(--s5)" }}>
+              <div className="section-label">Include</div>
+              <SectionPicker choices={choices} onToggle={toggle} disabled={running} />
+              <p className="small muted" style={{ marginBottom: 0 }}>
+                {nothingTicked
+                  ? "Tick at least one."
+                  : "Regenerating replaces the summary above."}
+              </p>
+            </div>
+          ) : null}
         </>
       ) : (
         <div className="panel">
@@ -704,15 +804,28 @@ function SummaryTab({
               ? "Summaries are the only feature that sends anything off this machine, and only when you ask."
               : "Summaries are written from the transcript, so this needs a transcript first."}
           </p>
+          {canGenerate && choices ? (
+            <>
+              <div className="section-label" style={{ marginTop: "var(--s5)" }}>
+                Include
+              </div>
+              <SectionPicker choices={choices} onToggle={toggle} disabled={running} />
+            </>
+          ) : null}
           <button
             type="button"
             className="button primary"
             onClick={generate}
-            disabled={running || !canGenerate}
-            style={{ marginTop: 6 }}
+            disabled={running || !canGenerate || nothingTicked}
+            style={{ marginTop: "var(--s5)" }}
           >
             {running ? "Writing…" : "Write a summary"}
           </button>
+          {nothingTicked ? (
+            <span className="small muted" style={{ marginLeft: "var(--s3)" }}>
+              Tick at least one.
+            </span>
+          ) : null}
         </div>
       )}
     </div>

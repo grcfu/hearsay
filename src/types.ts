@@ -15,6 +15,16 @@ export interface SystemStatus {
   problem: string | null;
 }
 
+/** One section the Summary tab offers before generating — mirrors `SectionChoice`. */
+export interface SectionChoice {
+  id: string;
+  label: string;
+  description: string;
+  /** The app's assessment rather than a record of what was said. Labelled as such. */
+  is_opinion: boolean;
+  selected: boolean;
+}
+
 /** What Settings shows and the detail pane needs to know about the summary provider. */
 export interface Settings {
   has_api_key: boolean;

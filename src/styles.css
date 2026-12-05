@@ -1551,3 +1551,77 @@ kbd {
 .bar-resize:hover::after {
   background: rgb(255 255 255 / 30%);
 }
+
+/* §10: section labels are small letterspaced caps, so the panes read as an index. Used
+   in the Audio tab and above the summary checkboxes. */
+.section-label {
+  font-size: 10.5px;
+  font-weight: var(--weight-medium);
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  color: var(--sapphire);
+  margin-bottom: var(--s3);
+}
+
+/* The section checkboxes in the Summary tab, shown before a summary is written and
+   behind a press afterwards. Two columns at the pane's usual width, one when it is
+   narrow — a single tall column pushes the button below the fold. */
+.sections {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: var(--s3) var(--s5);
+  margin: var(--s4) 0 var(--s5);
+}
+
+.section-pick {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s3);
+  cursor: default;
+}
+
+.section-pick input {
+  accent-color: var(--sapphire);
+  margin: 2px 0 0;
+  flex: none;
+}
+
+.section-pick-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+}
+
+.section-pick-label {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  color: var(--royal);
+  font-weight: 500;
+}
+
+/* Says a section is the app's assessment rather than a record of what was said. Set in
+   the interface face and in sapphire: §8a forbids inventing anything, and these two
+   sections are the stated exception, so they are marked wherever they are offered —
+   never in gold, which means recording and nothing else. */
+.section-tag {
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--sapphire);
+  border: var(--hairline);
+  border-radius: var(--radius-sm);
+  padding: 1px var(--s2);
+  font-weight: 400;
+}
+
+/* A button that recedes: it opens a panel rather than doing anything to the recording. */
+.button.quiet {
+  background: transparent;
+  border-color: transparent;
+  color: var(--sapphire);
+}
+
+.button.quiet:hover:not(:disabled) {
+  border-color: var(--shellstone);
+}

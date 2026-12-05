@@ -567,12 +567,95 @@ fn repair_escaped_newlines(text: &str) -> String {
     text.replace("\\r\\n", "\n").replace("\\n", "\n")
 }
 
+/// How much of a body has to be loose single letters before it is called shredded.
+///
+/// Measured over this app's own stored summaries: the clean ones sit at zero, and the
+/// one that arrived shredded at 11.5%. Four per cent is well clear of both.
+const SHREDDED_SHARE: f64 = 0.04;
+
+/// Below this many words a share means nothing — three fragments in a two-line summary
+/// would clear any threshold worth setting.
+const SHREDDED_MIN_WORDS: usize = 40;
+
+/// And a floor on the count itself, so a summary that genuinely says "plan B" and names
+/// a "J. Smith" cannot be refused for it.
+const SHREDDED_MIN_STRAY: usize = 5;
+
+/// Whether the model's prose came back with its words broken into fragments.
+///
+/// A summary is occasionally returned token-shredded: "the revenue cycle team" arrives as
+/// "the re venu e cycl e team", spaces landing on the boundaries the text was tokenised
+/// at. It is not a refusal and not a truncation — the response is well-formed JSON that
+/// matches the schema, so every check that reads `stop_reason` passes and the body stores
+/// and renders as though it were fine.
+///
+/// It cannot be repaired. Closing the gaps needs a judgement about which were in the text
+/// to begin with, and "in-ho use" is indistinguishable from a real hyphenation without
+/// guessing — §8a's rule is that garbled output is reported rather than silently
+/// rewritten, which is why `repair_escaped_newlines` is a repair and this is not.
+///
+/// Recognised by the share of one-letter words, which shredding leaves behind in bulk and
+/// prose does not: only "a" and "I" are words on their own.
+fn looks_shredded(text: &str) -> bool {
+    let mut words = 0usize;
+    let mut stray = 0usize;
+
+    // Apostrophes are held inside words, so a possessive does not shed an "s" that the
+    // count would read as a fragment.
+    for word in text.split(|c: char| !c.is_alphabetic() && c != '\'' && c != '\u{2019}') {
+        let letters = word.chars().filter(|c| c.is_alphabetic()).count();
+        if letters == 0 {
+            continue;
+        }
+        words += 1;
+        if letters == 1 && !matches!(word.trim_matches(['\'', '\u{2019}']), "a" | "A" | "I") {
+            stray += 1;
+        }
+    }
+
+    words >= SHREDDED_MIN_WORDS
+        && stray >= SHREDDED_MIN_STRAY
+        && (stray as f64) / (words as f64) >= SHREDDED_SHARE
+}
+
 impl Summary {
+    /// Decodes one provider's answer into a summary.
+    ///
+    /// Both providers are asked for the same JSON against the same schema, so what comes
+    /// back is the same shape however differently it was wrapped, and only the two
+    /// `summarize_*` functions know how to unwrap it. Everything that judges the decoded
+    /// summary belongs here rather than in either of them: a body is no more trustworthy
+    /// for having arrived from one provider than the other.
+    pub fn parse(text: &str) -> Result<Self> {
+        let summary: Self = serde_json::from_str(text)?;
+
+        // Measured over everything the model wrote at once. The fragments are spread
+        // across all three fields — the body shredded and the action items with it — and
+        // a title or a single item is far too short to judge on its own.
+        let prose = std::iter::once(summary.title.as_str())
+            .chain(std::iter::once(summary.summary_md.as_str()))
+            .chain(summary.action_items.iter().map(|item| item.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        if looks_shredded(&prose) {
+            return Err(anyhow!(
+                "the summary came back garbled — its words are broken into fragments. \
+                 Nothing was saved and the transcript and audio are untouched. Summarise \
+                 again to ask for another."
+            ));
+        }
+
+        Ok(summary)
+    }
+
     /// The full markdown to store, with action items appended as a section.
-    pub fn to_markdown(&self, speaker: Option<&str>) -> String {
+    pub fn to_markdown(&self, speaker: Option<&str>, sections: &[Section]) -> String {
         let speaker = speaker_or_default(speaker);
         let mut markdown = repair_escaped_newlines(self.summary_md.trim());
-        if self.action_items.is_empty() {
+        // The model fills the field whatever was ticked, because the schema requires it.
+        // Whether it is rendered is the user's choice.
+        if !sections.contains(&Section::ActionItems) || self.action_items.is_empty() {
             return markdown;
         }
         markdown.push_str("\n\n## Action items\n\n");
@@ -652,13 +735,34 @@ pub struct Summarized {
     pub model: &'static str,
 }
 
+/// Everything the model is told, assembled once for a pass.
+///
+/// Built before a provider is chosen, because neither provider changes a word of it —
+/// they differ only in where the two strings are posted. Built once rather than per
+/// attempt, so a retry and a walk down the model list cannot send subtly different
+/// instructions than the attempt before them.
+struct Prompts {
+    system: String,
+    user: String,
+}
+
 pub fn summarize(
     segments: &[Segment],
     markers: &[(Marker, i64, i64)],
     models: &[&'static str],
     speaker: Option<&str>,
+    sections: &[Section],
     report: impl FnMut(RetryNotice),
 ) -> Result<Summarized> {
+    // Refused rather than quietly defaulted. The tab disables the button with nothing
+    // ticked, so reaching here means something is wrong upstream, and substituting a
+    // summary the user did not ask for would hide it.
+    if sections.is_empty() {
+        return Err(anyhow!(
+            "choose at least one section to include before generating a summary"
+        ));
+    }
+
     let speaker = speaker_or_default(speaker);
     let transcript = render_transcript(segments, markers, Some(speaker));
     if transcript.trim().is_empty() {
@@ -668,22 +772,23 @@ pub fn summarize(
         ));
     }
 
+    let prompts = Prompts {
+        system: system_prompt(speaker, sections),
+        user: user_prompt(&transcript, speaker),
+    };
+
     match Provider::current() {
         Provider::Anthropic => {
-            across_models(models, report, |model| {
-                summarize_anthropic(&transcript, model, speaker)
-            })
+            across_models(models, report, |model| summarize_anthropic(&prompts, model))
         }
         Provider::Gemini => {
-            across_models(models, report, |model| {
-                summarize_gemini(&transcript, model, speaker)
-            })
+            across_models(models, report, |model| summarize_gemini(&prompts, model))
         }
     }
     .map(|(summary, model)| Summarized { summary, model })
 }
 
-fn summarize_anthropic(transcript: &str, model: &str, speaker: &str) -> Result<Summary> {
+fn summarize_anthropic(prompts: &Prompts, model: &str) -> Result<Summary> {
     let key = secrets::api_key()?.ok_or_else(|| {
         anyhow!(
             "no Anthropic API key is set. Add one in settings — everything else in \
@@ -696,7 +801,7 @@ fn summarize_anthropic(transcript: &str, model: &str, speaker: &str) -> Result<S
         "max_tokens": MAX_TOKENS,
         // Ask the API to fall back rather than return a refusal.
         "fallbacks": "default",
-        "system": system_prompt(speaker),
+        "system": &prompts.system,
         // A JSON schema instead of asking for markdown and parsing it back out: the
         // title and the action items arrive as separate fields rather than as headings
         // this code would have to find.
@@ -708,7 +813,7 @@ fn summarize_anthropic(transcript: &str, model: &str, speaker: &str) -> Result<S
         },
         "messages": [{
             "role": "user",
-            "content": user_prompt(transcript, speaker),
+            "content": &prompts.user,
         }],
     });
 
@@ -785,8 +890,7 @@ fn summarize_anthropic(transcript: &str, model: &str, speaker: &str) -> Result<S
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| anyhow!("the model returned no summary text"))?;
 
-    serde_json::from_str::<Summary>(text)
-        .context("the model's summary did not match the expected shape")
+    Summary::parse(text).context("the model's summary did not match the expected shape")
 }
 
 /// The same job against Google's Gemini API.
@@ -794,16 +898,13 @@ fn summarize_anthropic(transcript: &str, model: &str, speaker: &str) -> Result<S
 /// A different shape entirely — the schema lives in `generationConfig.responseSchema`,
 /// the system prompt in `systemInstruction`, and the answer comes back nested under
 /// `candidates`. Only this function knows any of that.
-fn summarize_gemini(transcript: &str, model: &str, speaker: &str) -> Result<Summary> {
-    across_thinking_dialects(|thinking| {
-        summarize_gemini_once(transcript, model, speaker, thinking)
-    })
+fn summarize_gemini(prompts: &Prompts, model: &str) -> Result<Summary> {
+    across_thinking_dialects(|thinking| summarize_gemini_once(prompts, model, thinking))
 }
 
 fn summarize_gemini_once(
-    transcript: &str,
+    prompts: &Prompts,
     model: &str,
-    speaker: &str,
     thinking: Option<&serde_json::Value>,
 ) -> Result<Summary> {
     let key = secrets::gemini_key()?.ok_or_else(|| {
@@ -827,10 +928,10 @@ fn summarize_gemini_once(
     }
 
     let request = serde_json::json!({
-        "systemInstruction": { "parts": [{ "text": system_prompt(speaker) }] },
+        "systemInstruction": { "parts": [{ "text": &prompts.system }] },
         "contents": [{
             "role": "user",
-            "parts": [{ "text": user_prompt(transcript, speaker) }],
+            "parts": [{ "text": &prompts.user }],
         }],
         "generationConfig": generation_config,
     });
@@ -932,8 +1033,7 @@ fn summarize_gemini_once(
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| anyhow!("Gemini returned no summary text"))?;
 
-    serde_json::from_str::<Summary>(text)
-        .context("Gemini's summary did not match the expected shape")
+    Summary::parse(text).context("Gemini's summary did not match the expected shape")
 }
 
 /// The same fields as [`schema`], in the dialect Gemini accepts.
@@ -994,12 +1094,12 @@ fn schema() -> serde_json::Value {
     })
 }
 
-/// The instructions the model works from, with `{name}` standing in for the recorder.
+/// The opening of every prompt, whatever sections were asked for.
 ///
-/// Kept as one editable string rather than assembled from fragments: this is the file
-/// someone opens when the summaries are not shaped the way they want, and a prompt split
-/// across a dozen `push_str` calls is a prompt nobody edits.
-const SYSTEM_PROMPT: &str = "\
+/// Fixed, and not one of the things a section can change: it establishes who `{name}`
+/// and `Them` are in the transcript, and a section that quietly dropped that would have
+/// every line attributed to the wrong person.
+const PROMPT_PREAMBLE: &str = "\
 You summarise recordings for {name}, who was there and recorded them.
 
 In the transcript, `{name}` is them and `Them` is everyone else.
@@ -1011,49 +1111,179 @@ Write for someone who was in the room and wants to remember it — not for someo
 missed it. Leave out the greetings, the scheduling chatter, and anything that would be \
 obvious to a person who was there.
 
-## Shape
+Write `summary_md` as markdown. Each bullet is one fact, one line. Nest at most one \
+level deep. Use sentence case in headings. Keep it proportionate: a ten-minute call \
+needs a handful of bullets, not a report.
 
-Write `summary_md` as bullet points grouped under `##` headings. Not paragraphs.
+Write only the sections asked for below, in the order they are given, and nothing else. \
+Never write a heading you have nothing substantial to put under — leave the section out \
+instead of padding it.";
 
-Choose two to four headings that name what this particular conversation was actually \
-about. Do not reuse a fixed template. A recruiting session might want `The role` and \
-`How to apply`; a coffee chat might want `About Dana` and `Advice she gave`; a project \
-meeting might want `What we decided` and `Still open`. Name the heading after the thing \
-discussed, so the summary is skimmable months later. Never write a heading you have \
-nothing substantial to put under.
-
-Each bullet is one fact, one line. Nest at most one level deep.
-
-End with a `## Worth remembering` section: the small concrete details that are easy to \
-forget and useful later — names and roles, companies, deadlines and dates, numbers, \
-tools or links mentioned, and the personal details worth recalling next time, like where \
-someone studied or what they are working on. Omit the section entirely if the transcript \
-genuinely has none.
-
-Do not write an action items heading. Action items are a separate field and are rendered \
-on their own.
-
+/// The close of every prompt. Fixed for the reasons §8a and §8 give.
+///
+/// The marker rules are the load-bearing part. A stretch of `[no microphone]` is not
+/// {name} staying quiet, and a section that judges how they did must not mark them down
+/// for silence that was never recorded — §8's rule that a gap must never become an
+/// assertion about somebody's behaviour. Welded to every section, including the ones
+/// that are asked for an opinion.
+const PROMPT_ACCURACY: &str = "\
 ## Accuracy
 
 Only record what the transcript supports. If something was discussed without being \
-settled, say it was left open rather than inventing a resolution. Where the transcript is \
-too garbled to interpret, leave it out instead of guessing.
+settled, say it was left open rather than inventing a resolution. Where the transcript \
+is too garbled to interpret, leave it out instead of guessing.
 
-Action items are commitments someone actually made, not topics that were mentioned. \
-Attribute each to `you` (meaning {name}) or `them`, and use `unassigned` when nobody \
-clearly took it — never guess a name.
+Do not write an action items heading. Action items are a separate field and are \
+rendered on their own. Fill that field with the commitments someone actually made, not \
+topics that were mentioned. Attribute each to `you` (meaning {name}) or `them`, and use \
+`unassigned` when nobody clearly took it — never guess a name.
 
-A line reading `[mic muted]` means {name} deliberately muted their microphone. Their side \
-of the conversation is missing there. Do not speculate about what was said.
+A line reading `[mic muted]` means {name} deliberately muted their microphone. Their \
+side of the conversation is missing there. Do not speculate about what was said.
 
-`[no microphone]` means the recording was not capturing {name} at all for that stretch — \
-they may have been speaking, and none of it was recorded. Do not treat it as {name} \
+`[no microphone]` means the recording was not capturing {name} at all for that stretch \
+— they may have been speaking, and none of it was recorded. Do not treat it as {name} \
 staying quiet, and do not speculate about what they said. `[system audio not captured]` \
 is the same absence on the other side, for a second or so while the recording was \
 switched over.
 
-Use sentence case in headings. Keep it proportionate: a ten-minute call needs a handful \
-of bullets, not a report.";
+Where a section asks you to judge how {name} did, judge only what the transcript shows \
+them saying. A stretch they were not recorded for is not evidence about them, in either \
+direction.";
+
+/// One section a summary can be asked for.
+///
+/// The user ticks these in the Summary tab before generating; the wording behind each
+/// one lives here and is never shown to them. §8a's prompt was a single string because
+/// "a prompt split across a dozen `push_str` calls is a prompt nobody edits" — that
+/// still holds, so each section is one editable paragraph rather than a set of flags
+/// assembled into a sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Section {
+    /// What the conversation was about, under headings named after it. The default.
+    Overview,
+    /// Every question asked and the answer it got.
+    QuestionsAndAnswers,
+    /// The small details that are easy to lose. The default alongside `Overview`.
+    WorthRemembering,
+    /// Where it went badly for the recorder, and what to do differently.
+    Struggles,
+    /// How the recorder came across, assessed. For an interview.
+    Performance,
+    /// The commitments made. Rendered from the schema field, not written by the model.
+    ActionItems,
+}
+
+impl Section {
+    /// Every section, in the order they are offered and the order they render in.
+    pub const ALL: &'static [Section] = &[
+        Section::Overview,
+        Section::QuestionsAndAnswers,
+        Section::WorthRemembering,
+        Section::Struggles,
+        Section::Performance,
+        Section::ActionItems,
+    ];
+
+    /// What a summary contains when nothing has been ticked — today's summary exactly,
+    /// so someone who never opens the checkboxes sees no change.
+    pub fn defaults() -> Vec<Section> {
+        vec![
+            Section::Overview,
+            Section::WorthRemembering,
+            Section::ActionItems,
+        ]
+    }
+
+    /// The stable name used over IPC and in the stored preference. Never shown.
+    pub fn id(self) -> &'static str {
+        match self {
+            Section::Overview => "overview",
+            Section::QuestionsAndAnswers => "questions_and_answers",
+            Section::WorthRemembering => "worth_remembering",
+            Section::Struggles => "struggles",
+            Section::Performance => "performance",
+            Section::ActionItems => "action_items",
+        }
+    }
+
+    /// The checkbox label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::Overview => "Overview",
+            Section::QuestionsAndAnswers => "Questions and answers",
+            Section::WorthRemembering => "Worth remembering",
+            Section::Struggles => "What I struggled with",
+            Section::Performance => "How I did",
+            Section::ActionItems => "Action items",
+        }
+    }
+
+    /// One line under the label, saying what ticking it gets you.
+    pub fn description(self) -> &'static str {
+        match self {
+            Section::Overview => "What the conversation was about",
+            Section::QuestionsAndAnswers => "Every question asked, and the answer it got",
+            Section::WorthRemembering => "Names, dates, numbers and details worth keeping",
+            Section::Struggles => "Where it went badly, and what to do differently",
+            Section::Performance => "How you came across, assessed — for an interview",
+            Section::ActionItems => "What was committed to, and by whom",
+        }
+    }
+
+    /// Whether this section is the app's judgement rather than a record of what was said.
+    ///
+    /// Surfaced next to the checkbox and beside the rendered section. §8a's rule is that
+    /// nothing is invented, and these two sections are the exception that proves it: an
+    /// assessment is not in the transcript by definition. It must never be mistaken
+    /// later for something somebody actually said.
+    pub fn is_opinion(self) -> bool {
+        matches!(self, Section::Struggles | Section::Performance)
+    }
+
+    /// The paragraph added to the prompt, or `None` for a section the model is not asked
+    /// to write.
+    ///
+    /// `ActionItems` is `None`: §8a keeps commitments in their own schema field, never a
+    /// heading the model writes, so ticking it changes what `to_markdown` renders rather
+    /// than what the model is told.
+    fn instruction(self) -> Option<&'static str> {
+        Some(match self {
+            Section::Overview => "\
+Instead of a single heading, choose two to four `##` headings that name what this \
+particular conversation was actually about, and put bullets under them. Do not reuse a \
+fixed template. A recruiting session might want `The role` and `How to apply`; a coffee \
+chat might want `About Dana` and `Advice she gave`; a project meeting might want `What \
+we decided` and `Still open`. Name the heading after the thing discussed, so the summary \
+is skimmable months later.",
+            Section::QuestionsAndAnswers => "\
+Under a `## Questions and answers` heading, list every question that was asked and the \
+answer it got, in the order they came up — one bullet per exchange, the question in bold \
+and then the answer. Include both the questions {name} asked and the questions asked of \
+them. Where a question was asked and never answered, say so rather than leaving it out.",
+            Section::WorthRemembering => "\
+Under a `## Worth remembering` heading, list the small concrete details that are easy to \
+forget and useful later: names and roles, companies, deadlines and dates, numbers, tools \
+or links mentioned, and the personal details worth recalling next time, like where \
+someone studied or what they are working on.",
+            Section::Struggles => "\
+Under a `## What I struggled with` heading, say where {name} had difficulty and what \
+they might do differently. Point at what they actually said — a question they could not \
+answer, an explanation that did not land, a point conceded too quickly, a place they \
+talked past someone. This is your assessment rather than a record of what was said, so \
+ground every point in something in the transcript. If they did not visibly struggle, say \
+so rather than inventing something to fill the section.",
+            Section::Performance => "\
+Under a `## How I did` heading, assess how {name} came across, as an interviewer would. \
+Cover what they did well, what weakened them, and give an overall verdict. This is your \
+opinion, not something the transcript states, so ground every point in something they \
+actually said. Be straight with them — a rating that flatters is no use. Where the \
+recording is too thin to judge, say so rather than rating them anyway.",
+            Section::ActionItems => return None,
+        })
+    }
+}
 
 /// The default label for the recorder when no name has been set.
 pub const DEFAULT_SPEAKER: &str = "You";
@@ -1066,8 +1296,36 @@ pub(crate) fn speaker_or_default(speaker: Option<&str>) -> &str {
     }
 }
 
-fn system_prompt(speaker: &str) -> String {
-    SYSTEM_PROMPT.replace("{name}", speaker)
+/// Assembles the instructions for one pass from the sections that were ticked.
+///
+/// A fixed frame with a swappable middle: the preamble that says who is who and the
+/// accuracy rules that §8 and §8a make non-negotiable sit either side of the sections,
+/// and no combination of ticks can drop either. `{name}` is substituted last, across the
+/// whole assembly, so a section's own paragraph can use it too.
+fn system_prompt(speaker: &str, sections: &[Section]) -> String {
+    let mut prompt = String::from(PROMPT_PREAMBLE);
+    prompt.push_str("\n\n## Sections\n\n");
+
+    let mut asked = 0;
+    for section in sections {
+        if let Some(instruction) = section.instruction() {
+            prompt.push_str(instruction);
+            prompt.push_str("\n\n");
+            asked += 1;
+        }
+    }
+
+    // Only `ActionItems` was ticked, which the model does not write. Say so rather than
+    // leaving the section list empty, which reads as an instruction gone missing.
+    if asked == 0 {
+        prompt.push_str(
+            "No prose sections were asked for. Leave `summary_md` empty and fill only \
+             the action items.\n\n",
+        );
+    }
+
+    prompt.push_str(PROMPT_ACCURACY);
+    prompt.replace("{name}", speaker)
 }
 
 /// The user turn. Separate from the system prompt so the transcript is clearly data.
@@ -1453,7 +1711,7 @@ mod tests {
             action_items: Vec::new(),
         };
 
-        let markdown = summary.to_markdown(None);
+        let markdown = summary.to_markdown(None, &Section::defaults());
         assert_eq!(
             markdown, "## Logistics\n\n* Twelve weeks\n* In San Francisco",
             "the escapes should have become line breaks"
@@ -1476,7 +1734,7 @@ mod tests {
         };
 
         assert_eq!(
-            summary.to_markdown(None),
+            summary.to_markdown(None, &Section::defaults()),
             spoken.trim(),
             "a well-formed body must survive untouched"
         );
@@ -1760,10 +2018,10 @@ mod tests {
     /// when a name is set means the plumbing broke.
     #[test]
     fn the_prompt_addresses_the_recorder_by_name() {
-        let prompt = system_prompt("Grace");
+        let prompt = system_prompt("Grace", &Section::defaults());
         assert!(prompt.contains("summarise recordings for Grace"));
         assert!(!prompt.contains("{name}"), "a placeholder survived: {prompt}");
-        assert!(system_prompt(DEFAULT_SPEAKER).contains("recordings for You"));
+        assert!(system_prompt(DEFAULT_SPEAKER, &Section::defaults()).contains("recordings for You"));
     }
 
     #[test]
@@ -1783,8 +2041,8 @@ mod tests {
                 owner: "you".into(),
             }],
         };
-        assert!(summary.to_markdown(Some("Grace")).contains("**Grace** — Send the deck"));
-        assert!(summary.to_markdown(None).contains("**You** — Send the deck"));
+        assert!(summary.to_markdown(Some("Grace"), &Section::defaults()).contains("**Grace** — Send the deck"));
+        assert!(summary.to_markdown(None, &Section::defaults()).contains("**You** — Send the deck"));
     }
 
     #[test]
@@ -1914,7 +2172,7 @@ mod tests {
             ],
         };
 
-        let markdown = summary.to_markdown(Some("Grace"));
+        let markdown = summary.to_markdown(Some("Grace"), &Section::defaults());
         assert!(markdown.contains("## Action items"));
         assert!(markdown.contains("- **Grace** — Draft the rollout plan"));
         assert!(markdown.contains("- **Unassigned** — Confirm the freeze window"));
@@ -1927,7 +2185,7 @@ mod tests {
             summary_md: "Nothing was decided.".into(),
             action_items: vec![],
         };
-        assert!(!summary.to_markdown(Some("Grace")).contains("Action items"));
+        assert!(!summary.to_markdown(Some("Grace"), &Section::defaults()).contains("Action items"));
     }
 
     #[test]
@@ -1950,5 +2208,297 @@ mod tests {
         assert_eq!(summary.title, "Q3 planning");
         assert_eq!(summary.action_items.len(), 1);
         assert_eq!(summary.action_items[0].owner, "them");
+    }
+
+    /// Enough clean prose to be judged, with nothing that reads as a fragment.
+    fn clean_prose() -> String {
+        "The internship runs for twelve weeks in San Francisco, and interns are placed \
+         on the core product team so they can ship features to production rather than \
+         work on a project that is thrown away at the end of the summer. The stack is \
+         Node on the back end and React with TypeScript on the front."
+            .to_string()
+    }
+
+    /// The failure this guard exists for: well-formed JSON, matching the schema, whose
+    /// prose has been broken along its token boundaries.
+    #[test]
+    fn a_body_whose_words_arrived_in_fragments_is_refused() {
+        let body = "## The role and team\n* Lin da leads the re venu e cycl e area , whi \
+                    ch hel ps hosp ital s aut omat e documentation to cle ar ins uran ce \
+                    and bi llin g clai ms . The tea m is curr entl y spli ttin g int o tw \
+                    o: one fo cus ing on the co re pro duc t and one dev elop ing a ne w \
+                    cla ims-audi tin g pro duc t.";
+        assert!(looks_shredded(body), "fragments this dense are not prose");
+
+        let json = serde_json::json!({
+            "title": "Meet and greet",
+            "summary_md": body,
+            "action_items": [],
+        })
+        .to_string();
+
+        let error = Summary::parse(&json).expect_err("a shredded body must not be stored");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("garbled") && message.contains("fragments"),
+            "the refusal should say what is wrong with it: {message}"
+        );
+        assert!(
+            message.contains("untouched"),
+            "and that nothing was lost: {message}"
+        );
+    }
+
+    /// The guard must not fire on the summaries it sits in front of every day.
+    #[test]
+    fn ordinary_prose_is_left_alone() {
+        assert!(!looks_shredded(&clean_prose()));
+
+        let json = serde_json::json!({
+            "title": "The internship",
+            "summary_md": clean_prose(),
+            "action_items": [{ "text": "Ask about the start date", "owner": "you" }],
+        })
+        .to_string();
+
+        Summary::parse(&json).expect("a clean summary must decode");
+    }
+
+    /// A single letter is a word in its own right often enough — an initial, a named
+    /// option — that a couple of them cannot be the whole signal.
+    #[test]
+    fn a_few_genuine_single_letters_are_not_shredding() {
+        let prose = format!("{} Plan B was raised by J. Smith, alongside option C.", clean_prose());
+        assert!(
+            !looks_shredded(&prose),
+            "initials and named options are ordinary prose"
+        );
+    }
+
+    /// A share over a handful of words means nothing, so a short body is not judged at
+    /// all rather than judged badly.
+    #[test]
+    fn a_body_too_short_to_judge_is_not_refused() {
+        assert!(
+            !looks_shredded("A b c d e f g h."),
+            "eight words cannot establish that anything is wrong"
+        );
+    }
+
+    /// The items are measured with the body rather than on their own.
+    ///
+    /// Shredding hits the whole response at once, and every field of it is too short to
+    /// convict alone — this body would not be judged by itself, because a share over
+    /// thirty words establishes nothing.
+    #[test]
+    fn shredded_action_items_are_weighed_with_the_body() {
+        let body = "## The role\n* Lin da leads the re venu e cycl e area , whi ch hel ps \
+                    hosp ital s aut omat e documentation to cle ar clai ms .";
+        assert!(
+            !looks_shredded(body),
+            "too short to judge on its own: that is the point of this test"
+        );
+
+        let json = serde_json::json!({
+            "title": "Meet and greet",
+            "summary_md": body,
+            "action_items": [
+                { "text": "As k Amb er abou t the pos sibi lity of a sum mer int erns hip \
+                           inst ead of a spr ing place ment dur ing the upc omin g call",
+                  "owner": "you" },
+            ],
+        })
+        .to_string();
+
+        Summary::parse(&json)
+            .expect_err("the body and the items together are plainly shredded");
+    }
+
+    /// And the items cannot drag a real summary down with them. Two fragmented lines
+    /// under a clean body stay below the floor, because a handful of loose letters is
+    /// not enough to call a summary garbled.
+    #[test]
+    fn a_clean_body_survives_a_couple_of_ragged_items() {
+        let json = serde_json::json!({
+            "title": "The internship",
+            "summary_md": clean_prose(),
+            "action_items": [
+                { "text": "Ke ep Lin da upda ted on the off er", "owner": "you" },
+            ],
+        })
+        .to_string();
+
+        Summary::parse(&json).expect("a summary this good must not be thrown away");
+    }
+
+    /// The two summaries one meeting produced, from the same model against the same
+    /// transcript: the first arrived shredded, and a second press produced the second.
+    ///
+    /// They are the reason the thresholds are where they are, and they are kept so that
+    /// tuning them cannot quietly stop catching the thing they were tuned against. Names
+    /// are replaced; every space the shredding left sits exactly where it fell.
+    const SHREDDED: &str = include_str!("../tests/fixtures/shredded_summary.md");
+    const CLEAN: &str = include_str!("../tests/fixtures/clean_summary.md");
+
+    #[test]
+    fn the_summary_that_arrived_shredded_is_still_recognised() {
+        assert!(
+            looks_shredded(SHREDDED),
+            "this is the body the guard was written for"
+        );
+    }
+
+    /// The same meeting, summarised again. A guard that refused this would cost the user
+    /// the good summary as well as the bad one.
+    #[test]
+    fn the_summary_that_arrived_intact_is_still_accepted() {
+        assert!(
+            !looks_shredded(CLEAN),
+            "this is what a working summary of the same conversation looks like"
+        );
+    }
+
+    /// Room on both sides of the threshold, so a small change to it does not silently
+    /// land on one of these.
+    #[test]
+    fn the_threshold_sits_well_clear_of_both() {
+        let share = |text: &str| {
+            let mut words = 0.0;
+            let mut stray = 0.0;
+            for word in text.split(|c: char| !c.is_alphabetic() && c != '\'' && c != '\u{2019}') {
+                let letters = word.chars().filter(|c| c.is_alphabetic()).count();
+                if letters == 0 {
+                    continue;
+                }
+                words += 1.0;
+                if letters == 1 && !matches!(word, "a" | "A" | "I") {
+                    stray += 1.0;
+                }
+            }
+            stray / words
+        };
+
+        assert!(
+            share(SHREDDED) > SHREDDED_SHARE * 2.0,
+            "the shredded body should clear the threshold by a wide margin, not squeak \
+             over it: {:.1}%",
+            share(SHREDDED) * 100.0
+        );
+        assert!(
+            share(CLEAN) < SHREDDED_SHARE / 2.0,
+            "and the clean one should sit far below it: {:.1}%",
+            share(CLEAN) * 100.0
+        );
+    }
+
+    /// Ticking nothing changes nothing: the default set is what the app produced before
+    /// the checkboxes existed.
+    #[test]
+    fn the_defaults_are_todays_summary() {
+        let prompt = system_prompt("Grace", &Section::defaults());
+        assert!(
+            prompt.contains("choose two to four `##` headings"),
+            "the overview section should be on by default"
+        );
+        assert!(
+            prompt.contains("## Worth remembering"),
+            "and so should worth remembering"
+        );
+        assert!(
+            Section::defaults().contains(&Section::ActionItems),
+            "action items rendered before the checkboxes existed and must keep rendering"
+        );
+    }
+
+    /// Only what was ticked, and the frame around it.
+    #[test]
+    fn a_section_is_in_the_prompt_only_when_it_is_ticked() {
+        let prompt = system_prompt("Grace", &[Section::QuestionsAndAnswers]);
+        assert!(prompt.contains("## Questions and answers"));
+        assert!(
+            !prompt.contains("## Worth remembering"),
+            "an unticked section must not be asked for: {prompt}"
+        );
+        assert!(
+            !prompt.contains("choose two to four"),
+            "nor the overview"
+        );
+    }
+
+    /// §8 and §8a: no combination of ticks can drop the rules that keep a gap from
+    /// becoming an assertion about somebody.
+    #[test]
+    fn the_accuracy_rules_survive_every_combination() {
+        for sections in [
+            Section::defaults(),
+            vec![Section::Performance],
+            vec![Section::ActionItems],
+            Section::ALL.to_vec(),
+        ] {
+            let prompt = system_prompt("Grace", &sections);
+            assert!(
+                prompt.contains("[no microphone]") && prompt.contains("Do not speculate"),
+                "the marker rules went missing for {sections:?}"
+            );
+            assert!(
+                prompt.contains("Only record what the transcript supports"),
+                "the accuracy block went missing for {sections:?}"
+            );
+            assert!(
+                prompt.contains("`Them` is everyone else"),
+                "the preamble went missing for {sections:?}"
+            );
+            assert!(!prompt.contains("{name}"), "a placeholder survived for {sections:?}");
+        }
+    }
+
+    /// An assessment must still be anchored to what was recorded — marking someone down
+    /// for a stretch their microphone was not open for is §8's gap-as-assertion.
+    #[test]
+    fn a_section_that_judges_is_told_what_it_may_judge_on() {
+        let prompt = system_prompt("Grace", &[Section::Performance]);
+        assert!(
+            prompt.contains("not evidence about them"),
+            "an unrecorded stretch must not count against them: {prompt}"
+        );
+        assert!(Section::Performance.is_opinion());
+        assert!(!Section::Overview.is_opinion());
+    }
+
+    /// Action items are a schema field, so the model is never asked to write them —
+    /// ticking the box alone leaves it with no prose to produce, and it is told that
+    /// rather than handed an empty list of sections.
+    #[test]
+    fn action_items_alone_asks_for_no_prose() {
+        let prompt = system_prompt("Grace", &[Section::ActionItems]);
+        assert!(prompt.contains("Leave `summary_md` empty"));
+        assert!(
+            !prompt.contains("Do not write an action items heading")
+                || prompt.contains("separate field"),
+            "the schema rule stays in the accuracy block either way"
+        );
+    }
+
+    /// The field is filled whatever was ticked; whether it renders is the user's call.
+    #[test]
+    fn unticking_action_items_leaves_them_out_of_the_markdown() {
+        let summary = Summary {
+            title: "Sync".to_string(),
+            summary_md: "## What we decided\n* Ship on Friday".to_string(),
+            action_items: vec![ActionItem {
+                text: "Send the deck".to_string(),
+                owner: "you".to_string(),
+            }],
+        };
+
+        assert!(summary
+            .to_markdown(Some("Grace"), &[Section::Overview, Section::ActionItems])
+            .contains("Send the deck"));
+        assert!(
+            !summary
+                .to_markdown(Some("Grace"), &[Section::Overview])
+                .contains("Send the deck"),
+            "unticked action items must not be rendered"
+        );
     }
 }
