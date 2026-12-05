@@ -1625,3 +1625,11 @@ kbd {
 .button.quiet:hover:not(:disabled) {
   border-color: var(--shellstone);
 }
+
+/* Where this recording's Drive backup stands (§8f). Sits between the meta row and the tabs. */
+.backup-line {
+  margin: 6px 0 0;
+}
+.backup-line .link {
+  font-size: inherit;
+}

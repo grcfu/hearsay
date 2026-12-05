@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ask, save } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   isPermissionGranted,
   requestPermission,
@@ -430,6 +431,8 @@ export function Detail({ eventId, seekMs, onChanged }: Props) {
           </button>
         </div>
 
+        <BackupLine eventId={event.id} />
+
         <div className="tabs" role="tablist">
           {(["summary", "transcript", "ask", "audio"] as Tab[]).map((name) => (
             <button
@@ -843,6 +846,86 @@ function SummaryTab({
         </div>
       )}
     </div>
+  );
+}
+
+type BackupStatus = {
+  folder: string;
+  name: string;
+  backed_up_at: string | null;
+  last_error: string | null;
+  link: string | null;
+  has_audio: boolean;
+};
+
+/**
+ * Where this recording's Drive backup stands (§8f).
+ *
+ * "Backed up" is shown only once the backup thread has checked Drive kept exactly what
+ * was sent, so it can be read as the confirmation it looks like. Nothing at all is shown
+ * for a recording backups do not cover.
+ */
+function BackupLine({ eventId }: { eventId: number }) {
+  const [status, setStatus] = useState<BackupStatus | null>(null);
+  const [sending, setSending] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      setStatus(await invoke<BackupStatus | null>("backup_status", { eventId }));
+    } catch {
+      setStatus(null);
+    }
+  }, [eventId]);
+
+  useEffect(() => {
+    setSending(false);
+    void load();
+    const unlisten = listen<{ event_id: number; stage: string }>("backup", (message) => {
+      if (message.payload.event_id !== eventId) return;
+      setSending(message.payload.stage === "started");
+      void load();
+    });
+    return () => {
+      void unlisten.then((stop) => stop());
+    };
+  }, [eventId, load]);
+
+  if (sending) {
+    return <p className="small muted backup-line">Backing up to Google Drive…</p>;
+  }
+  if (!status) return null;
+
+  if (status.backed_up_at) {
+    const what = status.has_audio ? "Transcript and audio" : "Transcript";
+    return (
+      <p className="small backup-line">
+        <span style={{ color: "var(--sapphire)" }}>✓</span> {what} backed up to{" "}
+        {status.link ? (
+          <button type="button" className="link" onClick={() => void openUrl(status.link!)}>
+            {status.folder}
+          </button>
+        ) : (
+          <strong>{status.folder}</strong>
+        )}{" "}
+        as “{status.name}”
+      </p>
+    );
+  }
+
+  return (
+    <p className="small backup-line" style={{ color: "var(--danger)" }}>
+      Not backed up yet{status.last_error ? `: ${status.last_error}` : ""}.{" "}
+      <button
+        type="button"
+        className="link"
+        onClick={() => {
+          setSending(true);
+          void invoke("retry_backups");
+        }}
+      >
+        Try again
+      </button>
+    </p>
   );
 }
 

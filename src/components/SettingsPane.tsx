@@ -508,6 +508,22 @@ function DriveSection() {
     void load();
   }, [load]);
 
+  const [autoSort, setAutoSort] = useState(true);
+
+  useEffect(() => {
+    void invoke<boolean>("backup_auto_sort").then(setAutoSort, () => undefined);
+  }, []);
+
+  const toggleSort = async (on: boolean) => {
+    setAutoSort(on);
+    try {
+      await invoke("set_backup_auto_sort", { on });
+    } catch (problem) {
+      setAutoSort(!on);
+      setFailure(String((problem as { message?: string })?.message ?? problem));
+    }
+  };
+
   const connect = async () => {
     setBusy(true);
     setFailure(null);
@@ -556,9 +572,28 @@ function DriveSection() {
       </div>
 
       {status?.connected ? (
-        <button type="button" className="button destructive" onClick={disconnect}>
-          Disconnect
-        </button>
+        <>
+          <p className="small muted" style={{ margin: "0 0 10px" }}>
+            Every recording made from now on is sent to <strong>Hearsay Backups</strong> in
+            your Drive once it is transcribed — the transcript and the audio — and checked
+            against what Drive stored. Each recording shows where it went.
+          </p>
+          <label className="row small" style={{ marginBottom: 12, gap: 8 }}>
+            <input
+              type="checkbox"
+              checked={autoSort}
+              onChange={(changed) => void toggleSort(changed.target.checked)}
+            />
+            <span>
+              <strong>Sort backups automatically.</strong> Asks your summary provider for a
+              folder and a clear name, from the transcript. Off, or with no API key, every
+              backup goes to Unsorted under its own title.
+            </span>
+          </label>
+          <button type="button" className="button destructive" onClick={disconnect}>
+            Disconnect
+          </button>
+        </>
       ) : (
         <>
           <ol className="steps">

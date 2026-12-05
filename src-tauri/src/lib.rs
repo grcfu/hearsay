@@ -3,6 +3,7 @@
 //! Commands and state only. Anything that could be tested without a window belongs in
 //! `hearsay-audio` or `hearsay-core`.
 
+mod backup;
 mod commands;
 mod permission;
 mod recovery;
@@ -100,6 +101,10 @@ pub fn run() {
             commands::drive::drive_status,
             commands::drive::connect_drive,
             commands::drive::disconnect_drive,
+            commands::drive::backup_status,
+            commands::drive::backup_auto_sort,
+            commands::drive::set_backup_auto_sort,
+            commands::drive::retry_backups,
         ])
         .setup(move |app| {
             // Recording is driven from the window; without one there is nothing to drive
@@ -118,6 +123,7 @@ pub fn run() {
             tray::build(app.handle())?;
             shortcuts::register(app.handle());
             commands::calendar::spawn_auto_arm(app.handle().clone());
+            backup::spawn(app.handle().clone(), Arc::clone(&db_for_recovery));
             Ok(())
         })
         .run(tauri::generate_context!())

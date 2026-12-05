@@ -15,6 +15,10 @@ These are not preferences. Violating any of them is a bug, even if the app still
      when the user asks for a summary (§8a) or sends a question about that recording
      (§8b). One channel, two triggers, both requiring an explicit press. Never on a
      timer, never in the background, never for a recording the user is not looking at.
+     **One exception, under exception 3's opt-in:** while Drive backup is connected and
+     "Sort backups automatically" is on, each finished recording's transcript is sent
+     once to choose its backup folder and name (§8f). Connecting Drive with the switch
+     on is the press; turning the switch off stops it.
   2. **Google Calendar reads** (§11), when the user connects a calendar — read-only,
      titles and times only, and nothing is ever uploaded.
   3. **Google Drive backup** (§11a), when the user connects Drive — a finished
@@ -795,6 +799,43 @@ replaces it with an AAC copy** — the same `afconvert` pass and 96 kbps as an `
   those transcribed before this existed, and any whose pass stored its transcript but
   died before compressing. This is a format change, not a deletion: §8d's rule against
   sweeping on a schedule is about destroying a user's audio, and this keeps all of it.
+
+## 8f. Backing up to Google Drive
+
+Once Drive is connected (§11a), every recording **started after the moment it was first
+connected** is sent to `Hearsay Backups/<folder>/` in the user's Drive, as two files with
+one name: `<date> - <title> (#id).md` (title, date, summary, full transcript) and
+`… .m4a`. Recordings from before that moment are never sent — they predate the user's
+request, and may already have been copied by hand. Reconnecting does not move the moment.
+
+- **"Backed up" means Drive confirmed it.** Each upload is compared with Drive's own
+  `sha256Checksum` of the bytes it kept (the size when Drive gives no checksum, and
+  nothing on trust when it gives neither). `backed_up_at` is written only after every file
+  passed. The "Free up space" screen deletes audio on the strength of this line, so it is
+  never drawn because a request returned 200.
+- **The backup waits for compression** (§8e). A recording still held as a WAV is not
+  ready: sending it would upload sixteen times the bytes for a file about to be replaced.
+- **Progress is saved per file.** A pass that uploaded the transcript and died before the
+  audio resumes at the audio, rather than leaving a second copy of the transcript in Drive.
+- **The folder is decided once, before anything is uploaded**, so files land where they
+  belong instead of being moved after. With sorting on and an API key set, `classify`
+  asks the summary provider for one folder from a fixed list and a specific title — the
+  only LLM call made without a press (§1). Off, with no key, or on any failure, the
+  backup goes to `Unsorted` under the recording's own title: a backup must never wait on a
+  provider being up. An answer naming a folder off the list is treated as Unsorted, so a
+  model can never create a folder in someone's Drive.
+- **One thread does it**, for the life of the app, so two passes never send the same
+  recording. It is nudged when a pass finishes, when a compression finishes and when Drive
+  is connected, and otherwise wakes every ten minutes — which is how a backup that failed
+  offline is retried without the user doing anything. A pass stops at the first error
+  that means Google cannot be reached at all.
+- **Folder ids are cached and checked.** The user can delete or move a folder in Drive at
+  any time; a cached id is used only if Drive still has it, untrashed, in the right
+  parent. Otherwise it is found or made again.
+- **The detail pane says where it went**: "✓ Transcript and audio backed up to Hearsay
+  Backups/<folder>", linking to the folder, or the last error with a way to retry.
+- **A summary written later does not update the backup.** The `.md` is the transcript as
+  it stood when it was sent.
 
 ---
 

@@ -295,6 +295,8 @@ fn run(
             "echoes_dropped": echoes_dropped,
         }),
     );
+    // Compressed above, so it is ready to send now.
+    crate::backup::nudge();
     Ok(())
 }
 
@@ -375,6 +377,7 @@ pub fn spawn_compression(app: AppHandle, db: Arc<Database>, event_id: i64) {
             compress(&db, event_id, &path);
             // So an open detail pane stops pointing its player at the removed WAV.
             let _ = app.emit("audio_compressed", serde_json::json!({ "event_id": event_id }));
+            crate::backup::nudge();
         })
         .map(|_| ())
         .unwrap_or_else(|error| {
