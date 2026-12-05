@@ -182,6 +182,69 @@ pub fn file_name(event: &Event, title: &str) -> String {
     format!("{date} - {title} (#{})", event.id)
 }
 
+/// A recording whose audio is on this machine and also, by its backup record, in Drive.
+#[derive(Debug, Clone)]
+pub struct Freeable {
+    pub event: Event,
+    pub backup: Backup,
+    pub bytes: u64,
+}
+
+/// Recordings the "Free up space" screen may offer, largest first. Reads the database and
+/// the disk only: being listed here is not enough to be deleted — [`confirm_audio_in_drive`]
+/// is asked again, against Drive itself, at the moment of deletion.
+pub fn freeable(db: &Database) -> Result<Vec<Freeable>> {
+    let backups: HashMap<i64, Backup> = db
+        .backups()?
+        .into_iter()
+        .filter(|backup| backup.backed_up_at.is_some() && backup.audio_file_id.is_some())
+        .map(|backup| (backup.event_id, backup))
+        .collect();
+    let mut out: Vec<Freeable> = db
+        .events()?
+        .into_iter()
+        .filter(|event| !event.audio_was_deleted())
+        .filter_map(|event| {
+            let backup = backups.get(&event.id)?.clone();
+            let bytes = crate::storage::audio_bytes(event.audio_path.as_deref())?;
+            Some(Freeable { event, backup, bytes })
+        })
+        .collect();
+    out.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    Ok(out)
+}
+
+/// Checks, against Drive now, that this recording's audio there is the file on disk.
+///
+/// The last thing asked before audio is deleted from this machine. The backup record says
+/// it was uploaded; this says it is still there — not deleted, not in the bin — and that
+/// its checksum is the checksum of the local file, which is the file about to go.
+pub fn confirm_audio_in_drive(db: &Database, event_id: i64) -> Result<()> {
+    let backup = db
+        .backup(event_id)?
+        .filter(|backup| backup.backed_up_at.is_some())
+        .ok_or_else(|| anyhow!("this recording has not been backed up"))?;
+    let file_id = backup
+        .audio_file_id
+        .ok_or_else(|| anyhow!("this recording's audio was not part of its backup"))?;
+    let event = db
+        .event(event_id)?
+        .ok_or_else(|| anyhow!("no recording with id {event_id}"))?;
+    let path = event
+        .audio_path
+        .ok_or_else(|| anyhow!("this recording has no audio file"))?;
+    let local = std::fs::read(&path).with_context(|| format!("could not read {path}"))?;
+
+    let token = drive::access_token()?;
+    let stored = drive::file(&token, &file_id)?
+        .ok_or_else(|| anyhow!("the backup of the audio is no longer in Google Drive"))?;
+    if stored.trashed {
+        bail!("the backup of the audio is in the Google Drive bin");
+    }
+    check_stored(&stored, &sha256_hex(&local), local.len() as u64)
+        .context("the audio in Google Drive is not the same as the file here")
+}
+
 /// Uploads whatever of the backup is still missing, saving progress after each file.
 fn send(db: &Database, event: &Event, backup: &mut Backup, speaker: Option<&str>) -> Result<()> {
     let token = drive::access_token()?;
@@ -431,6 +494,47 @@ mod tests {
         assert!(text.contains("- Recording: N.m4a"));
         assert!(text.contains("`Grace` is you"));
         assert!(text.contains("[00:02] Them: Hello"));
+    }
+
+    /// Only audio that is both here and confirmed uploaded is ever offered for deletion.
+    #[test]
+    fn only_backed_up_audio_still_on_disk_is_offered_to_free() {
+        let db = Database::open_in_memory().expect("opens");
+        let dir = std::env::temp_dir().join(format!("hearsay-freeable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, vec![0u8; 1000]).expect("writes");
+            path.display().to_string()
+        };
+        let row = |event_id, audio: Option<&str>, done: bool| Backup {
+            event_id,
+            folder: "1 - Interviews".into(),
+            name: "n".into(),
+            transcript_file_id: Some("t".into()),
+            audio_file_id: audio.map(str::to_string),
+            backed_up_at: done.then(Utc::now),
+            sorted_at: None,
+            last_error: None,
+            last_attempt_at: None,
+        };
+        let new = |title, path: Option<&str>| {
+            db.create_event(title, "conversation", Utc::now(), path, None).expect("event")
+        };
+
+        let offered = new("Backed up", Some(&file("a.m4a")));
+        db.save_backup(&row(offered, Some("a"), true)).expect("saves");
+        let unfinished = new("Half done", Some(&file("b.m4a")));
+        db.save_backup(&row(unfinished, None, false)).expect("saves");
+        let transcript_only = new("No audio uploaded", Some(&file("c.m4a")));
+        db.save_backup(&row(transcript_only, None, true)).expect("saves");
+        let gone = new("File gone", Some(&dir.join("missing.m4a").display().to_string()));
+        db.save_backup(&row(gone, Some("d"), true)).expect("saves");
+        new("Never backed up", Some(&file("e.m4a")));
+
+        let listed: Vec<i64> = freeable(&db).expect("lists").iter().map(|f| f.event.id).collect();
+        assert_eq!(listed, vec![offered]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

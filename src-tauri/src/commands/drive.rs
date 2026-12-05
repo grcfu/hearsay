@@ -122,3 +122,68 @@ pub fn set_backup_auto_sort(state: State<'_, AppState>, on: bool) -> CommandResu
 pub fn retry_backups() {
     crate::backup::nudge();
 }
+
+/// One row of the "Free up space" screen.
+#[derive(Debug, Serialize)]
+pub struct FreeableAudio {
+    pub event_id: i64,
+    pub title: String,
+    pub started_at: String,
+    pub bytes: u64,
+    pub folder: String,
+    pub backed_up_at: Option<String>,
+}
+
+/// Recordings whose audio is backed up and still on this machine. No network: listing is
+/// not deleting, and [`free_up_space`] checks Drive again before anything goes.
+#[tauri::command]
+pub fn freeable_audio(state: State<'_, AppState>) -> CommandResult<Vec<FreeableAudio>> {
+    Ok(backup::freeable(&state.db)?
+        .into_iter()
+        .map(|item| FreeableAudio {
+            event_id: item.event.id,
+            title: item.event.display_title().to_string(),
+            started_at: item.event.started_at.to_rfc3339(),
+            bytes: item.bytes,
+            folder: format!("{}/{}", backup::ROOT, item.backup.folder),
+            backed_up_at: item.backup.backed_up_at.map(|at| at.to_rfc3339()),
+        })
+        .collect())
+}
+
+#[derive(Debug, Serialize)]
+pub struct Skipped {
+    pub event_id: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FreedSpace {
+    pub deleted: Vec<i64>,
+    pub bytes: u64,
+    /// Recordings that were chosen and kept, with why. Never silently dropped.
+    pub skipped: Vec<Skipped>,
+}
+
+/// Deletes the audio of exactly the recordings the user ticked, each only after Drive
+/// confirms it holds the same file. Transcripts and summaries stay.
+///
+/// Off the main thread: each recording is a round trip to Google and a hash of the file.
+#[tauri::command(async)]
+pub fn free_up_space(state: State<'_, AppState>, event_ids: Vec<i64>) -> CommandResult<FreedSpace> {
+    let mut freed = FreedSpace { deleted: Vec::new(), bytes: 0, skipped: Vec::new() };
+    for event_id in event_ids {
+        if let Err(error) = backup::confirm_audio_in_drive(&state.db, event_id) {
+            freed.skipped.push(Skipped { event_id, reason: format!("{error:#}") });
+            continue;
+        }
+        match super::events::remove_audio(&state, event_id) {
+            Ok(reclaimed) => {
+                freed.deleted.push(event_id);
+                freed.bytes += reclaimed.bytes;
+            }
+            Err(error) => freed.skipped.push(Skipped { event_id, reason: error.message }),
+        }
+    }
+    Ok(freed)
+}

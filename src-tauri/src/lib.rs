@@ -105,6 +105,8 @@ pub fn run() {
             commands::drive::backup_auto_sort,
             commands::drive::set_backup_auto_sort,
             commands::drive::retry_backups,
+            commands::drive::freeable_audio,
+            commands::drive::free_up_space,
         ])
         .setup(move |app| {
             // Recording is driven from the window; without one there is nothing to drive

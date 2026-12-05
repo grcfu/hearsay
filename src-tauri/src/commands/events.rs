@@ -149,6 +149,12 @@ pub struct ReclaimedAudio {
 ///   audio would throw away everything it was rather than only the largest part.
 #[tauri::command]
 pub fn delete_audio(state: State<'_, AppState>, event_id: i64) -> CommandResult<ReclaimedAudio> {
+    remove_audio(&state, event_id)
+}
+
+/// [`delete_audio`]'s rules, for every path that deletes audio. Shared, so the "Free up
+/// space" screen can never delete something the detail pane would refuse.
+pub fn remove_audio(state: &AppState, event_id: i64) -> CommandResult<ReclaimedAudio> {
     if let Some(active) = state.lock_recording()?.as_ref() {
         if active.event_id == event_id {
             return Err(CommandError {
