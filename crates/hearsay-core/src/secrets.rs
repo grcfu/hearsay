@@ -25,6 +25,11 @@ const CALENDAR_CLIENT: &str = "google-calendar-client";
 /// Keychain for exactly the same reasons the API key does.
 const CALENDAR_TOKENS: &str = "google-calendar-tokens";
 
+/// Google OAuth client and tokens for Drive backup (§11a). A grant of its own, so
+/// disconnecting Drive leaves the calendar connected and the other way round.
+const DRIVE_CLIENT: &str = "google-drive-client";
+const DRIVE_TOKENS: &str = "google-drive-tokens";
+
 fn entry() -> Result<keyring::Entry> {
     named_entry(ACCOUNT)
 }
@@ -110,6 +115,32 @@ pub fn set_calendar_tokens(value: &str) -> Result<()> {
 
 pub fn clear_calendar_tokens() -> Result<()> {
     remove(CALENDAR_TOKENS)
+}
+
+/// Drive backup's OAuth client details, as stored JSON.
+pub fn drive_client() -> Result<Option<String>> {
+    read(DRIVE_CLIENT)
+}
+
+pub fn set_drive_client(value: &str) -> Result<()> {
+    write(DRIVE_CLIENT, value)
+}
+
+pub fn clear_drive_client() -> Result<()> {
+    remove(DRIVE_CLIENT)
+}
+
+/// Drive backup's OAuth tokens, as stored JSON.
+pub fn drive_tokens() -> Result<Option<String>> {
+    read(DRIVE_TOKENS)
+}
+
+pub fn set_drive_tokens(value: &str) -> Result<()> {
+    write(DRIVE_TOKENS, value)
+}
+
+pub fn clear_drive_tokens() -> Result<()> {
+    remove(DRIVE_TOKENS)
 }
 
 /// Stores the key, replacing any existing one.

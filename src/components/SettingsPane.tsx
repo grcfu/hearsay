@@ -253,6 +253,16 @@ export function SettingsPane({ status, onStatusChange }: Props) {
           <CalendarSection />
         </section>
 
+        <section style={{ marginBottom: 28 }}>
+          <h2>Backup</h2>
+          <p className="muted small" style={{ marginTop: 4 }}>
+            Optional. Connecting Google Drive lets Hearsay back up each recording's audio
+            and transcript to your own Drive once it is transcribed. Hearsay can see only
+            the files it creates there, nothing else in your Drive.
+          </p>
+          <DriveSection />
+        </section>
+
         <section>
           <h2>On disk</h2>
           <div className="panel" style={{ marginTop: 12 }}>
@@ -444,6 +454,173 @@ function CalendarSection() {
               type="button"
               className="button primary"
               disabled={busy || !clientId.trim() || !clientSecret.trim()}
+              onClick={connect}
+            >
+              {busy ? "Waiting…" : "Connect"}
+            </button>
+          </div>
+        </>
+      )}
+
+      {note ? (
+        <p className="small muted" style={{ margin: "8px 0 0" }}>
+          {note}
+        </p>
+      ) : null}
+      {failure ? (
+        <p className="small" style={{ margin: "8px 0 0", color: "var(--danger)" }}>
+          {failure}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Connecting Google Drive for backup.
+ *
+ * Reuses the calendar's OAuth client when there is one, so connecting is a single press:
+ * the client only identifies the user's Google Cloud project, and this connection still
+ * asks for its own, narrower scope. The secret never comes to the frontend — an empty
+ * pair of fields tells the backend to use the one on file.
+ */
+function DriveSection() {
+  const [status, setStatus] = useState<{
+    connected: boolean;
+    account: string | null;
+    has_saved_client: boolean;
+  } | null>(null);
+  const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setStatus(await invoke("drive_status"));
+    } catch {
+      setStatus(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const connect = async () => {
+    setBusy(true);
+    setFailure(null);
+    setNote(
+      "A browser window has opened. Sign in with the Google account you want backups in.",
+    );
+    try {
+      const account = await invoke<string>("connect_drive", { clientId, clientSecret });
+      setClientId("");
+      setClientSecret("");
+      setNote(`Connected as ${account}. Check that is the account you meant.`);
+      await load();
+    } catch (problem) {
+      setNote(null);
+      setFailure(String((problem as { message?: string })?.message ?? problem));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const disconnect = async () => {
+    try {
+      await invoke("disconnect_drive");
+      setNote(
+        "Disconnected. Your backups stay in Drive. Revoke Hearsay in your Google account to remove its access there too.",
+      );
+      await load();
+    } catch (problem) {
+      setFailure(String((problem as { message?: string })?.message ?? problem));
+    }
+  };
+
+  const reuse = status?.has_saved_client ?? false;
+  const typed = clientId.trim() !== "" && clientSecret.trim() !== "";
+
+  return (
+    <div className="panel" style={{ marginTop: 12 }}>
+      <div className="row" style={{ marginBottom: 10 }}>
+        <strong>Google Drive</strong>
+        <span className="spacer" />
+        <span className="small muted">
+          {status?.connected
+            ? `Connected${status.account ? ` as ${status.account}` : ""}`
+            : "Not connected"}
+        </span>
+      </div>
+
+      {status?.connected ? (
+        <button type="button" className="button destructive" onClick={disconnect}>
+          Disconnect
+        </button>
+      ) : (
+        <>
+          <ol className="steps">
+            <li>
+              <span>
+                <strong>Enable the Google Drive API</strong> in the same Google Cloud
+                project{reuse ? " you set up for the calendar" : ""}, and click Enable.
+                <button
+                  type="button"
+                  className="link step-note"
+                  onClick={() =>
+                    void openUrl(
+                      "https://console.cloud.google.com/apis/library/drive.googleapis.com",
+                    )
+                  }
+                >
+                  Open the Drive API page →
+                </button>
+              </span>
+            </li>
+            <li>
+              <span>
+                <strong>Connect</strong>, and pick the account you want backups in when
+                Google asks. If the consent screen is still in Testing, add that account
+                under Test users first.
+              </span>
+            </li>
+          </ol>
+
+          {reuse ? (
+            <p className="small muted" style={{ margin: "0 0 8px" }}>
+              Uses the Google client already saved in your Keychain. To use a different
+              one, paste it below.
+            </p>
+          ) : (
+            <p className="small muted" style={{ margin: "0 0 8px" }}>
+              Needs a Desktop OAuth client — the calendar setup above walks through
+              making one.
+            </p>
+          )}
+          <div className="row" style={{ marginBottom: 8 }}>
+            <input
+              className="search-input"
+              placeholder={reuse ? "Client ID (optional)" : "Client ID"}
+              autoComplete="off"
+              value={clientId}
+              onChange={(changed) => setClientId(changed.target.value)}
+            />
+          </div>
+          <div className="row">
+            <input
+              className="search-input"
+              type="password"
+              placeholder={reuse ? "Client secret (optional)" : "Client secret"}
+              autoComplete="off"
+              value={clientSecret}
+              onChange={(changed) => setClientSecret(changed.target.value)}
+            />
+            <button
+              type="button"
+              className="button primary"
+              disabled={busy || (!reuse && !typed)}
               onClick={connect}
             >
               {busy ? "Waiting…" : "Connect"}

@@ -8,6 +8,7 @@ pub mod chat;
 pub mod compress;
 pub mod db;
 pub mod dedupe;
+pub mod drive;
 pub mod export;
 pub mod google;
 pub mod paths;

@@ -9,7 +9,7 @@ searchable events. Single user, single machine, no server, no accounts.
 
 These are not preferences. Violating any of them is a bug, even if the app still runs.
 
-- **Nothing leaves the machine** except two named, opt-in exceptions, both using the
+- **Nothing leaves the machine** except three named, opt-in exceptions, all using the
   user's own credentials:
   1. **LLM calls about one recording's transcript** (Anthropic or Gemini), made only
      when the user asks for a summary (§8a) or sends a question about that recording
@@ -17,11 +17,16 @@ These are not preferences. Violating any of them is a bug, even if the app still
      timer, never in the background, never for a recording the user is not looking at.
   2. **Google Calendar reads** (§11), when the user connects a calendar — read-only,
      titles and times only, and nothing is ever uploaded.
+  3. **Google Drive backup** (§11a), when the user connects Drive — a finished
+     recording's audio and transcript, to the user's own Drive, under the `drive.file`
+     scope that lets Hearsay see only the files it created. **This is the only channel
+     that carries audio**, and the only one that runs without a press per item:
+     connecting is the opt-in, and disconnecting stops it.
 
-  There is no third. Adding one is a spec change, not an implementation detail.
+  There is no fourth. Adding one is a spec change, not an implementation detail.
 
-  Audio is never uploaded by either. What goes out is transcript text, which was
-  produced on this machine.
+  The first two never carry audio. What they send is transcript text, which was produced
+  on this machine.
 - **No analytics, no telemetry, no crash reporting, no update checks.** Do not add a dependency that
   phones home. If a crate or npm package does background network I/O, it does not belong here.
 
@@ -63,7 +68,8 @@ hearsay/
 ├── rust-toolchain.toml       pinned toolchain
 ├── crates/
 │   ├── hearsay-audio/        AudioSource trait, WAV writer, ring buffer, mute, echo detection
-│   └── hearsay-core/         db, transcription driver, compression, summaries, secrets, calendar
+│   └── hearsay-core/         db, transcription driver, compression, summaries, secrets,
+│                             Google sign-in, calendar, Drive
 ├── src-tauri/                thin Tauri app: commands + state, no business logic
 ├── src/                      React frontend
 ├── helper/                   Swift audio helper (dumb pipe, see §3)
@@ -880,6 +886,9 @@ Client details and tokens live in the **Keychain**, never in SQLite or a file.
 - When a meeting starts, the menu bar **offers** to record. It never starts on its own.
   Offered once per meeting, never repeated.
 
+The sign-in itself lives in `google.rs`, shared with Drive (§11a). Each connection is a
+grant of its own, with its own scope and its own tokens.
+
 **Summaries are never written back to the calendar.** This was considered and rejected: a
 calendar event's description is visible to every guest on the invite, and Google offers
 no per-person private field. Writing a summary there would push notes about a 1:1, an
@@ -887,6 +896,29 @@ interview, or a vendor call to everyone present, irreversibly. The detail pane h
 **Copy summary** button instead, which leaves the judgement of who should read it with
 the person who was in the room. Adding write access would also mean upgrading the OAuth
 scope beyond `calendar.readonly`, which §1 rules out.
+
+---
+
+## 11a. Google Drive
+
+Optional and off until connected, for backing recordings up to the user's own Drive.
+The same loopback sign-in as §11 (`google.rs`), as **a separate grant**: its own scope,
+its own tokens in the Keychain, so disconnecting Drive never touches the calendar and the
+other way round.
+
+- **Scope is `drive.file`.** Hearsay can see and change only files it created itself — it
+  cannot list, read or touch anything else in the user's Drive. It is also a non-sensitive
+  scope, so a published consent screen needs no Google verification and the 7-day
+  expiry of a Testing-mode grant (§11's setup) does not apply.
+- **The calendar's OAuth client is reused when there is one.** A client only identifies
+  the user's Google Cloud project and grants nothing by itself; reusing it makes
+  connecting one press. The secret never reaches the frontend: the command takes empty
+  fields to mean "the client on file".
+- **The account is shown.** With several Google accounts signed in to a browser, picking
+  the wrong one in Google's chooser is easy and silent, and every backup would then land
+  somewhere the user is not looking. The account is asked for once at connect — which
+  also proves the Drive API is enabled, the commonest setup mistake — and stored with the
+  tokens, so Settings reads it without touching the network.
 
 ---
 

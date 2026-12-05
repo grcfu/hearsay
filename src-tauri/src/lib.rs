@@ -97,6 +97,9 @@ pub fn run() {
             commands::calendar::connect_calendar,
             commands::calendar::disconnect_calendar,
             commands::calendar::link_to_calendar,
+            commands::drive::drive_status,
+            commands::drive::connect_drive,
+            commands::drive::disconnect_drive,
         ])
         .setup(move |app| {
             // Recording is driven from the window; without one there is nothing to drive

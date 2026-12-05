@@ -5,6 +5,7 @@
 //! those behind.
 
 pub mod calendar;
+pub mod drive;
 pub mod chat;
 pub mod events;
 pub mod export;
