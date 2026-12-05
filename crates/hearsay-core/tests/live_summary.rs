@@ -12,7 +12,7 @@
 //! ```
 
 use hearsay_core::db::Segment;
-use hearsay_core::summary::{self, Provider};
+use hearsay_core::summary::{self, Provider, Section};
 use std::time::Instant;
 
 fn segment(id: i64, channel: &str, start_ms: i64, text: &str) -> Segment {
@@ -66,7 +66,7 @@ fn each_candidate_summarizes_on_its_own() {
     for model in &probe {
         let started = Instant::now();
         let result =
-            summary::summarize(&transcript(), &[], &[*model], None, |notice| {
+            summary::summarize(&transcript(), &[], &[*model], None, &Section::defaults(), |notice| {
                 println!(
                     "  {model}: attempt {} of {} busy, waiting {}s: {}",
                     notice.attempt,
@@ -101,6 +101,7 @@ fn a_transcript_is_summarized() {
         &[],
         provider.models(),
         None,
+        &Section::defaults(),
         summary::ignore_retries,
     )
     .expect("the summary should arrive");
@@ -108,9 +109,9 @@ fn a_transcript_is_summarized() {
         "--- {} in {:.1}s ---\n{}",
         done.model,
         started.elapsed().as_secs_f32(),
-        done.summary.to_markdown(None)
+        done.summary.to_markdown(None, &Section::defaults())
     );
-    assert!(done.summary.to_markdown(None).contains("##"), "the body has headings");
+    assert!(done.summary.to_markdown(None, &Section::defaults()).contains("##"), "the body has headings");
 }
 
 /// An hour of fabricated meeting, at the segment count a real one reaches. The short
@@ -157,7 +158,7 @@ fn each_candidate_summarizes_an_hour() {
     for model in &probe {
         let started = Instant::now();
         let result =
-            summary::summarize(&long_transcript(), &[], &[*model], None, |notice| {
+            summary::summarize(&long_transcript(), &[], &[*model], None, &Section::defaults(), |notice| {
                 println!(
                     "  {model}: attempt {} of {} busy, waiting {}s: {}",
                     notice.attempt,
@@ -170,7 +171,7 @@ fn each_candidate_summarizes_an_hour() {
         match result {
             Ok(done) => println!(
                 "{model}: answered in {elapsed:.1}s, {} chars, {} action items",
-                done.summary.to_markdown(None).len(),
+                done.summary.to_markdown(None, &Section::defaults()).len(),
                 done.summary.action_items.len()
             ),
             Err(e) => {
