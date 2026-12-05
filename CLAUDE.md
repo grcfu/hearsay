@@ -63,7 +63,7 @@ hearsay/
 ├── rust-toolchain.toml       pinned toolchain
 ├── crates/
 │   ├── hearsay-audio/        AudioSource trait, WAV writer, ring buffer, mute, echo detection
-│   └── hearsay-core/         db, transcription driver, summaries, secrets, calendar
+│   └── hearsay-core/         db, transcription driver, compression, summaries, secrets, calendar
 ├── src-tauri/                thin Tauri app: commands + state, no business logic
 ├── src/                      React frontend
 ├── helper/                   Swift audio helper (dumb pipe, see §3)
@@ -673,6 +673,10 @@ a save sheet. Local only — this is a file copy, not a share, and no network is
 
 - The extension decides the format: **`.m4a`** (AAC at 96 kbps, roughly 43 MB an hour,
   the default the sheet prefills) or **`.wav`** (the original bytes, copied verbatim).
+- **A recording already compressed (§8e) is copied, not re-encoded**, when it is saved
+  whole as `.m4a` — it is already AAC at this bitrate, and a second encode only loses.
+  A `.wav` copy or a span of one is made from a decode of the `.m4a` into Hearsay's own
+  directory, so the cut is still on an exact frame boundary.
 - **A span can be saved instead of the whole recording** — the reason to keep audio is
   usually one part of it. `wav::extract` cuts on a frame boundary and copies the sample
   bytes across without decoding them, so a span of a `conversation` recording keeps its
@@ -742,10 +746,49 @@ WAV.
 - **The list shows what each recording weighs**, because choosing what to delete is a
   comparison and nobody makes one by opening every recording in turn.
 
-Compressing instead of deleting was considered and is not available. The transcription
-sidecar reads audio through `soundfile`/libsndfile, which does not decode AAC, so
-converting recordings to the `.m4a` that §8c exports would break re-transcription in
-exactly the way deleting does — while only recovering some of the space.
+Since §8e a finished recording is already compressed, so what this reclaims is the
+`.m4a` — roughly 43 MB an hour rather than 700.
+
+---
+
+## 8e. Compressing a finished recording
+
+A recording is **captured as a WAV and kept as an `.m4a`**. The WAV is not negotiable while
+the recording runs: its header is rewritten as it goes, so a recording cut short by sleep,
+a crash or a dead battery is still readable and the startup pass (§8) adopts it. An MP4
+writes its index last, and one cut short is unreadable — compressing during capture would
+trade a few hundred megabytes for the whole meeting whenever the process dies.
+
+Once the transcript is stored, the WAV has done that job. **A finished transcription pass
+replaces it with an AAC copy** — the same `afconvert` pass and 96 kbps as an `.m4a` export
+(§8c), roughly 43 MB an hour against 700 — before reporting itself done.
+
+- **The copy is checked before anything is removed.** Written under a working name, then
+  compared with the original by `afinfo`: the same channel count, and a length within half
+  a second (AAC rounds to 1024-sample frames and carries a priming delay, so the two are
+  never identical to the sample). Only a copy that passes is given the final name. A
+  converter that exits cleanly having written a short or mono file is exactly the silent
+  failure this project treats as a bug, and here it would cost the audio for good.
+- **The row moves before the WAV goes.** Interrupted the other way round, a recording
+  would point at a file that is gone; this way round, it leaves a spare WAV.
+- **A recording that cannot be compressed keeps its WAV.** It is logged, not reported as a
+  failed pass: the transcript was stored and nothing was lost.
+- **The channel split survives** (§4). A `conversation` recording stays stereo with the
+  microphone on the left; a `listen_only` one stays mono.
+- **Readers that need PCM decode on demand.** The transcription sidecar reads through
+  `soundfile`/libsndfile, which cannot decode AAC, and a span export cuts on WAV frame
+  boundaries. Both ask `compress::readable_wav` for a scratch WAV decoded from the `.m4a`,
+  in Hearsay's own directory and removed however the call ends. Re-transcribing a
+  compressed recording therefore still works, a few seconds slower.
+- **Compression takes the transcription queue and the in-flight mark.** It removes the
+  file a pass, a deletion or a re-transcription would otherwise be reading, so it waits its
+  turn behind them and refuses them while it runs. A pass reads the recording's path from
+  the row when its turn comes, not when it was queued, since a compression ahead of it may
+  have moved the file.
+- **On launch, transcribed recordings still held as a WAV are queued for compression** —
+  those transcribed before this existed, and any whose pass stored its transcript but
+  died before compressing. This is a format change, not a deletion: §8d's rule against
+  sweeping on a schedule is about destroying a user's audio, and this keeps all of it.
 
 ---
 
