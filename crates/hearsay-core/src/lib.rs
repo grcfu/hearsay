@@ -5,6 +5,7 @@
 
 pub mod calendar;
 pub mod chat;
+pub mod compress;
 pub mod db;
 pub mod dedupe;
 pub mod export;

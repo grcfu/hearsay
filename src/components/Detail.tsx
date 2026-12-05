@@ -227,6 +227,20 @@ export function Detail({ eventId, seekMs, onChanged }: Props) {
     };
   }, [eventId, load, onChanged]);
 
+  // A recording compressed in the background (one transcribed before compression
+  // existed) moves from its WAV to an `.m4a`. Reloading points the player at the new
+  // file; left alone it would keep a source that no longer exists.
+  useEffect(() => {
+    const unlisten = listen<{ event_id: number }>("audio_compressed", (message) => {
+      if (message.payload.event_id !== eventId) return;
+      void load();
+      onChanged();
+    });
+    return () => {
+      void unlisten.then((stop) => stop());
+    };
+  }, [eventId, load, onChanged]);
+
   // The summary pass, listened for here for the same reason: it outlives the tab.
   useEffect(() => {
     const unlisten = listen<{

@@ -12,6 +12,9 @@
 //! only then is the result compressed — so a span is the original samples, not a decode and
 //! re-encode of them.
 //!
+//! A recording compressed after transcription (see [`crate::compress`]) is decoded back to
+//! a scratch WAV for a `.wav` copy or a span, and copied as it is for a whole `.m4a`.
+//!
 //! The compressed pass is `afconvert`, which ships with macOS. That keeps this to a
 //! `Command` spawn with no new dependency and nothing bundled — the same shape as the
 //! transcription sidecar, and, like it, entirely local.
@@ -129,12 +132,19 @@ pub fn export_audio(source: &Path, destination: &Path, span: Option<Span>) -> Re
 
     let format = ExportFormat::from_path(destination)?;
 
+    // A recording that has been compressed after transcription (see `compress`) is
+    // already AAC at the export bitrate. Saved whole as `.m4a` it is copied as it is —
+    // encoding it a second time would only lose quality — and every other export reads a
+    // WAV decoded from it, which is what the cut and the `.wav` copy need.
+    if format == ExportFormat::M4a && span.is_none() && crate::compress::is_compressed(source) {
+        copy(source, destination)?;
+        return written(destination);
+    }
+    let readable = crate::compress::readable_wav(source)?;
+    let source = readable.path();
+
     match (format, span) {
-        (ExportFormat::Wav, None) => {
-            std::fs::copy(source, destination).with_context(|| {
-                format!("could not write {}", destination.display())
-            })?;
-        }
+        (ExportFormat::Wav, None) => copy(source, destination)?,
         (ExportFormat::M4a, None) => convert_to_m4a(source, destination)?,
         (ExportFormat::Wav, Some(span)) => {
             cut(source, destination, span)?;
@@ -150,6 +160,17 @@ pub fn export_audio(source: &Path, destination: &Path, span: Option<Span>) -> Re
         }
     }
 
+    written(destination)
+}
+
+fn copy(source: &Path, destination: &Path) -> Result<()> {
+    std::fs::copy(source, destination)
+        .with_context(|| format!("could not write {}", destination.display()))?;
+    Ok(())
+}
+
+/// The size of what an export wrote, refusing an empty file.
+fn written(destination: &Path) -> Result<u64> {
     let written = std::fs::metadata(destination)
         .with_context(|| format!("could not read back {}", destination.display()))?
         .len();
@@ -224,7 +245,7 @@ impl Drop for Scratch {
 }
 
 /// Runs the AAC pass, cleaning up after itself if it fails.
-fn convert_to_m4a(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn convert_to_m4a(source: &Path, destination: &Path) -> Result<()> {
     let output = Command::new("/usr/bin/afconvert")
         .arg("-f")
         .arg("m4af")
@@ -251,7 +272,7 @@ fn convert_to_m4a(source: &Path, destination: &Path) -> Result<()> {
 ///
 /// It prints its usage screen on a bad argument, so the whole of stderr is mostly noise;
 /// the first line is the actual complaint.
-fn diagnosis(output: &std::process::Output) -> String {
+pub(crate) fn diagnosis(output: &std::process::Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     stderr
         .lines()
@@ -574,6 +595,46 @@ mod tests {
         assert!(!destination.exists(), "no empty file should be left behind");
 
         std::fs::remove_file(&source).ok();
+    }
+
+    /// A recording already compressed after transcription is saved whole as `.m4a` by
+    /// copying it: it is already AAC at this bitrate, and a second encode only loses.
+    #[test]
+    fn a_compressed_recording_is_copied_not_re_encoded() {
+        let dir = std::env::temp_dir();
+        let wav = dir.join(format!("hearsay-export-compressed-{}.wav", std::process::id()));
+        let destination = dir.join(format!("hearsay-export-compressed-out-{}.m4a", std::process::id()));
+        write_test_wav_ms(&wav, 1_000);
+        let compressed = crate::compress::compress_recording(&wav).expect("compressed");
+
+        export_audio(&compressed.path, &destination, None).expect("the copy should succeed");
+        assert_eq!(
+            std::fs::read(&compressed.path).expect("source"),
+            std::fs::read(&destination).expect("destination"),
+        );
+
+        for path in [&wav, &compressed.path, &destination] {
+            std::fs::remove_file(path).ok();
+        }
+    }
+
+    /// A span of a compressed recording still comes out as an exact WAV cut: the
+    /// recording is decoded first and the cut is made on the decode.
+    #[test]
+    fn a_span_of_a_compressed_recording_is_cut_from_a_decode() {
+        let dir = std::env::temp_dir();
+        let wav = dir.join(format!("hearsay-export-cspan-{}.wav", std::process::id()));
+        let destination = dir.join(format!("hearsay-export-cspan-out-{}.wav", std::process::id()));
+        write_test_wav_ms(&wav, 2_000);
+        let compressed = crate::compress::compress_recording(&wav).expect("compressed");
+
+        let span = Span::new(500, 1_500).expect("a forward span is valid");
+        let written = export_audio(&compressed.path, &destination, Some(span)).expect("the cut succeeds");
+        assert_eq!(written, 44 + 48_000 * 2 * 2, "one second of 48 kHz stereo");
+
+        for path in [&wav, &compressed.path, &destination] {
+            std::fs::remove_file(path).ok();
+        }
     }
 
     /// Half a second of stereo tone, written by hand so the test needs no fixture file.

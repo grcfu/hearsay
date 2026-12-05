@@ -17,6 +17,12 @@
 //! core it can get. Two of them alongside a live recording starve the writer thread, and
 //! audio the mixer has to drop is gone with no marker in the transcript — a worse outcome
 //! than a transcript arriving later. So passes queue, oldest first.
+//!
+//! **A finished pass compresses the recording.** Once the transcript is stored the WAV has
+//! done the job it was captured as a WAV for, so it is replaced by a checked AAC copy
+//! (`hearsay_core::compress`) before the pass reports itself done. Compression takes the
+//! same queue and the same in-flight mark as a pass, because it removes the file a pass,
+//! a deletion or a re-transcription would otherwise be reading.
 
 use crate::state::{AppState, CommandError, CommandResult};
 use chrono::Utc;
@@ -25,7 +31,7 @@ use hearsay_core::db::NewSegment;
 use hearsay_core::transcribe::{transcribe_recording, TranscribeEvent, DEFAULT_MODEL};
 use hearsay_core::Database;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use tauri::{AppHandle, Emitter, State};
 
@@ -192,12 +198,21 @@ fn run(
 ) -> anyhow::Result<()> {
     let models_dir = hearsay_core::paths::models_dir()?;
 
+    // The path this pass was queued with may be stale by the time its turn comes: a
+    // compression queued ahead of it replaces the WAV with an `.m4a`. The row is the
+    // authority on where the audio is now.
+    let audio_path = current_audio_path(db, event_id).unwrap_or_else(|| audio_path.to_path_buf());
+
     let _ = app.emit(
         "transcription",
         serde_json::json!({ "event_id": event_id, "stage": "started" }),
     );
 
-    let segments = transcribe_recording(audio_path, mode, DEFAULT_MODEL, &models_dir, |event| {
+    // The sidecar reads through libsndfile, which cannot decode AAC, so a compressed
+    // recording is decoded to a scratch WAV for the length of the pass.
+    let readable = hearsay_core::compress::readable_wav(&audio_path)?;
+
+    let segments = transcribe_recording(readable.path(), mode, DEFAULT_MODEL, &models_dir, |event| {
         let payload = match &event {
             TranscribeEvent::Download { file, percent } => serde_json::json!({
                 "event_id": event_id, "stage": "downloading",
@@ -268,6 +283,11 @@ fn run(
     // transcribed, and must not be picked up by recovery on every launch from now on.
     db.mark_transcribed(event_id, Utc::now())?;
 
+    // Before `done`, so the pane reloads once with the recording's final path rather than
+    // loading the WAV and then losing it a few seconds later.
+    drop(readable);
+    compress(db, event_id, &audio_path);
+
     let _ = app.emit(
         "transcription",
         serde_json::json!({
@@ -276,6 +296,90 @@ fn run(
         }),
     );
     Ok(())
+}
+
+/// Where a recording's audio is now, according to its row.
+fn current_audio_path(db: &Database, event_id: i64) -> Option<PathBuf> {
+    db.event(event_id).ok().flatten()?.audio_path.map(PathBuf::from)
+}
+
+/// Replaces a transcribed recording's WAV with a checked `.m4a`.
+///
+/// Never fails the caller. A recording that cannot be compressed keeps its WAV, which is
+/// exactly what it had before, and the reason is logged.
+///
+/// The row is pointed at the new file **before** the WAV is removed. The other order,
+/// interrupted, leaves a row pointing at a file that is gone — playback, export and
+/// re-transcription all broken for a recording whose audio is sitting right there under
+/// another name. This order, interrupted, leaves a spare WAV.
+fn compress(db: &Database, event_id: i64, wav: &Path) {
+    if hearsay_core::compress::is_compressed(wav) || !wav.is_file() {
+        return;
+    }
+
+    let done = match hearsay_core::compress::compress_recording(wav) {
+        Ok(done) => done,
+        Err(error) => {
+            tracing::warn!("kept recording {event_id} as a WAV: could not compress it: {error:#}");
+            return;
+        }
+    };
+
+    if let Err(error) = db.set_audio_path(event_id, &done.path.to_string_lossy()) {
+        tracing::warn!("kept recording {event_id} as a WAV: could not record the new file: {error:#}");
+        let _ = std::fs::remove_file(&done.path);
+        return;
+    }
+
+    if let Err(error) = std::fs::remove_file(wav) {
+        tracing::warn!(
+            "recording {event_id} now plays from {}, but the WAV it replaced could not be \
+             removed — {}: {error}",
+            done.path.display(),
+            wav.display()
+        );
+    }
+
+    tracing::info!(
+        "compressed recording {event_id}: {} MB to {} MB",
+        done.bytes_before / 1_000_000,
+        done.bytes_after / 1_000_000
+    );
+}
+
+/// Compresses a recording that was transcribed before compression existed, or whose
+/// pass finished but was interrupted before it could compress.
+///
+/// Queued behind transcription like a pass, and marked in flight like one, so nothing
+/// reads or deletes the WAV while it is being replaced.
+pub fn spawn_compression(app: AppHandle, db: Arc<Database>, event_id: i64) {
+    let busy = InFlight::mark(event_id);
+    std::thread::Builder::new()
+        .name(format!("hearsay-compress-{event_id}"))
+        .spawn(move || {
+            let _busy = busy;
+            let (ticket, _) = QUEUE.join();
+            let _turn = QUEUE.wait_for(ticket);
+
+            // Read at the turn, not when queued: a deletion or a pass ahead in the queue
+            // may have changed what is there.
+            let Ok(Some(event)) = db.event(event_id) else {
+                return;
+            };
+            if event.transcribed_at.is_none() {
+                return;
+            }
+            let Some(path) = event.audio_path.map(PathBuf::from) else {
+                return;
+            };
+            compress(&db, event_id, &path);
+            // So an open detail pane stops pointing its player at the removed WAV.
+            let _ = app.emit("audio_compressed", serde_json::json!({ "event_id": event_id }));
+        })
+        .map(|_| ())
+        .unwrap_or_else(|error| {
+            tracing::error!("could not start the compression thread: {error}");
+        });
 }
 
 /// Re-runs transcription for a recording that already exists.

@@ -41,6 +41,9 @@ pub fn run(app: &AppHandle, db: &Arc<Database>) {
     if let Err(error) = resume_transcription(app, db) {
         tracing::error!("could not resume transcription: {error:#}");
     }
+    if let Err(error) = resume_compression(app, db) {
+        tracing::error!("could not resume compression: {error:#}");
+    }
 }
 
 /// Gives every abandoned recording a real end time, taken from the audio itself.
@@ -173,6 +176,35 @@ fn resume_transcription(app: &AppHandle, db: &Arc<Database>) -> Result<()> {
             path,
             mode,
         );
+    }
+    Ok(())
+}
+
+/// Queues compression for transcribed recordings still held as a WAV.
+///
+/// Two ways to get here: a recording transcribed before compression existed, and a pass
+/// whose transcript was stored but whose process went away before it could compress.
+/// Queued behind transcription, never ahead of it, and started off this thread — setup
+/// waits on nothing but the queueing.
+fn resume_compression(app: &AppHandle, db: &Arc<Database>) -> Result<()> {
+    let waiting: Vec<i64> = db
+        .events()?
+        .into_iter()
+        .filter(|event| event.ended_at.is_some() && event.transcribed_at.is_some())
+        .filter(|event| {
+            event.audio_path.as_deref().is_some_and(|path| {
+                let path = Path::new(path);
+                path.is_file() && !hearsay_core::compress::is_compressed(path)
+            })
+        })
+        .map(|event| event.id)
+        .collect();
+
+    if !waiting.is_empty() {
+        tracing::info!("compressing {} transcribed recording(s) still held as WAV", waiting.len());
+    }
+    for event_id in waiting {
+        crate::commands::transcription::spawn_compression(app.clone(), Arc::clone(db), event_id);
     }
     Ok(())
 }
