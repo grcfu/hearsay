@@ -198,6 +198,31 @@ const MIGRATIONS: &[&str] = &[
             OR summary_md LIKE '%\n*%'
             OR summary_md LIKE '%\n-%');
     "#,
+    // Drive backup (§8f): where each recording's backup is, and how far it has got.
+    //
+    // A table of its own rather than columns on `events`: a backup is a fact about a
+    // copy somewhere else, not about the recording, and most recordings — everything from
+    // before Drive was connected — will never have one.
+    //
+    // The two file ids are written as each upload is verified, so a backup interrupted
+    // between the transcript and the audio resumes with the audio instead of uploading
+    // the transcript twice. `backed_up_at` is set only once everything there is to send
+    // has been sent and checked, and it is what "backed up" means everywhere else.
+    // `sorted_at` records that the folder was decided, whether by the model or by
+    // falling back to Unsorted, so a recording is never sent to be sorted twice.
+    r#"
+    CREATE TABLE backups (
+        event_id           INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+        folder             TEXT    NOT NULL,
+        name               TEXT    NOT NULL,
+        transcript_file_id TEXT,
+        audio_file_id      TEXT,
+        backed_up_at       TEXT,
+        sorted_at          TEXT,
+        last_error         TEXT,
+        last_attempt_at    TEXT
+    );
+    "#,
 ];
 
 /// A recording session and everything known about it.
@@ -272,6 +297,41 @@ impl Event {
     /// the file itself has to stat it.
     pub fn has_audio(&self) -> bool {
         self.audio_path.is_some()
+    }
+}
+
+/// Where a recording's Drive backup is, and how far it has got. §8f.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Backup {
+    pub event_id: i64,
+    /// The folder it is filed in, by name: one of `classify::FOLDERS` or `Unsorted`.
+    pub folder: String,
+    /// The file name both files share, without an extension.
+    pub name: String,
+    pub transcript_file_id: Option<String>,
+    pub audio_file_id: Option<String>,
+    /// Set once everything there was to send has been sent and checked.
+    pub backed_up_at: Option<DateTime<Utc>>,
+    /// Set once the folder has been decided, whichever way.
+    pub sorted_at: Option<DateTime<Utc>>,
+    /// Why the last attempt failed. Cleared by a success.
+    pub last_error: Option<String>,
+    pub last_attempt_at: Option<DateTime<Utc>>,
+}
+
+impl Backup {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            event_id: row.get("event_id")?,
+            folder: row.get("folder")?,
+            name: row.get("name")?,
+            transcript_file_id: row.get("transcript_file_id")?,
+            audio_file_id: row.get("audio_file_id")?,
+            backed_up_at: row.get("backed_up_at")?,
+            sorted_at: row.get("sorted_at")?,
+            last_error: row.get("last_error")?,
+            last_attempt_at: row.get("last_attempt_at")?,
+        })
     }
 }
 
@@ -795,6 +855,61 @@ impl Database {
         })
     }
 
+    // -- backups -----------------------------------------------------------------
+
+    /// A recording's backup, if one has been started.
+    pub fn backup(&self, event_id: i64) -> Result<Option<Backup>> {
+        self.with_connection(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT * FROM backups WHERE event_id = ?1",
+                    params![event_id],
+                    Backup::from_row,
+                )
+                .optional()?)
+        })
+    }
+
+    /// Every backup that has been started.
+    pub fn backups(&self) -> Result<Vec<Backup>> {
+        self.with_connection(|connection| {
+            let mut statement = connection.prepare("SELECT * FROM backups")?;
+            let rows = statement
+                .query_map([], Backup::from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Writes a backup's whole state, replacing what was there.
+    pub fn save_backup(&self, backup: &Backup) -> Result<()> {
+        self.with_connection(|connection| {
+            connection.execute(
+                "INSERT INTO backups (event_id, folder, name, transcript_file_id, audio_file_id,
+                                      backed_up_at, sorted_at, last_error, last_attempt_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(event_id) DO UPDATE SET
+                    folder = excluded.folder, name = excluded.name,
+                    transcript_file_id = excluded.transcript_file_id,
+                    audio_file_id = excluded.audio_file_id,
+                    backed_up_at = excluded.backed_up_at, sorted_at = excluded.sorted_at,
+                    last_error = excluded.last_error, last_attempt_at = excluded.last_attempt_at",
+                params![
+                    backup.event_id,
+                    backup.folder,
+                    backup.name,
+                    backup.transcript_file_id,
+                    backup.audio_file_id,
+                    backup.backed_up_at,
+                    backup.sorted_at,
+                    backup.last_error,
+                    backup.last_attempt_at,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
     // -- preferences -------------------------------------------------------------
 
     /// Reads a preference. `None` when it has never been set.
@@ -1136,6 +1251,39 @@ mod tests {
         );
     }
 
+    /// A backup's state is written whole and read back whole, and goes with its event.
+    #[test]
+    fn a_backup_is_stored_updated_and_deleted_with_its_recording() {
+        let db = Database::open_in_memory().expect("in-memory database opens");
+        let id = db
+            .create_event("Interview", "conversation", Utc::now(), None, None)
+            .expect("an event");
+        assert_eq!(db.backup(id).expect("reads"), None);
+
+        let mut backup = Backup {
+            event_id: id,
+            folder: "Unsorted".into(),
+            name: "2026-12-04 - Interview (#1)".into(),
+            transcript_file_id: Some("t".into()),
+            audio_file_id: None,
+            backed_up_at: None,
+            sorted_at: None,
+            last_error: Some("offline".into()),
+            last_attempt_at: Some(Utc::now()),
+        };
+        db.save_backup(&backup).expect("saves");
+        assert_eq!(db.backup(id).expect("reads").as_ref(), Some(&backup));
+
+        backup.audio_file_id = Some("a".into());
+        backup.backed_up_at = Some(Utc::now());
+        backup.last_error = None;
+        db.save_backup(&backup).expect("updates");
+        assert_eq!(db.backups().expect("lists"), vec![backup]);
+
+        db.delete_event(id).expect("deletes");
+        assert!(db.backups().expect("lists").is_empty(), "a backup row outliving its recording");
+    }
+
     /// A summary stored with its line breaks escaped renders as one paragraph. The text
     /// is all there, so it is repaired in place rather than regenerated — no API call, no
     /// second upload of the transcript, and no different summary.
@@ -1159,7 +1307,11 @@ mod tests {
         db.set_summary(fine, intact, Some("Other"), "gemini-3.5-flash")
             .expect("the summary stores");
 
-        let migration = MIGRATIONS.last().expect("there is a last migration");
+        // Found by what it does rather than by position: later migrations come after it.
+        let migration = MIGRATIONS
+            .iter()
+            .find(|migration| migration.contains("SET summary_md = replace"))
+            .expect("the repair migration is there");
         db.with_connection(|connection| {
             connection.execute_batch(migration)?;
             Ok(())

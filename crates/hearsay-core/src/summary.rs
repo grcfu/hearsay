@@ -746,6 +746,37 @@ struct Prompts {
     user: String,
 }
 
+/// One structured request to whichever provider is configured: the prompts, the shape
+/// the answer must take, and how to name the job in an error.
+///
+/// Summaries and sorting a backup (`classify`) both go through here, so the retry, the
+/// model walk, the refusal and truncation checks and the rule against echoing the
+/// request into an error are written once.
+pub(crate) struct Job<'a> {
+    pub system: &'a str,
+    pub user: &'a str,
+    /// The answer's shape for Anthropic, in JSON Schema.
+    pub schema: serde_json::Value,
+    /// The same shape in the dialect Gemini accepts.
+    pub gemini_schema: serde_json::Value,
+    pub max_tokens: u32,
+    /// What was being asked, for an error: "summarise this recording".
+    pub task: &'static str,
+}
+
+/// Sends `job` to the configured provider across `models`, returning the answer's JSON
+/// text and the model that produced it.
+pub(crate) fn complete(
+    job: &Job,
+    models: &[&'static str],
+    report: impl FnMut(RetryNotice),
+) -> Result<(String, &'static str)> {
+    match Provider::current() {
+        Provider::Anthropic => across_models(models, report, |model| complete_anthropic(job, model)),
+        Provider::Gemini => across_models(models, report, |model| complete_gemini(job, model)),
+    }
+}
+
 pub fn summarize(
     segments: &[Segment],
     markers: &[(Marker, i64, i64)],
@@ -776,19 +807,22 @@ pub fn summarize(
         system: system_prompt(speaker, sections),
         user: user_prompt(&transcript, speaker),
     };
+    let job = Job {
+        system: &prompts.system,
+        user: &prompts.user,
+        schema: schema(),
+        gemini_schema: gemini_schema(),
+        max_tokens: MAX_TOKENS,
+        task: "summarise this recording",
+    };
 
-    match Provider::current() {
-        Provider::Anthropic => {
-            across_models(models, report, |model| summarize_anthropic(&prompts, model))
-        }
-        Provider::Gemini => {
-            across_models(models, report, |model| summarize_gemini(&prompts, model))
-        }
-    }
-    .map(|(summary, model)| Summarized { summary, model })
+    let (text, model) = complete(&job, models, report)?;
+    let summary =
+        Summary::parse(&text).context("the model's summary did not match the expected shape")?;
+    Ok(Summarized { summary, model })
 }
 
-fn summarize_anthropic(prompts: &Prompts, model: &str) -> Result<Summary> {
+fn complete_anthropic(job: &Job, model: &str) -> Result<String> {
     let key = secrets::api_key()?.ok_or_else(|| {
         anyhow!(
             "no Anthropic API key is set. Add one in settings — everything else in \
@@ -798,22 +832,22 @@ fn summarize_anthropic(prompts: &Prompts, model: &str) -> Result<Summary> {
 
     let request = serde_json::json!({
         "model": model,
-        "max_tokens": MAX_TOKENS,
+        "max_tokens": job.max_tokens,
         // Ask the API to fall back rather than return a refusal.
         "fallbacks": "default",
-        "system": &prompts.system,
+        "system": job.system,
         // A JSON schema instead of asking for markdown and parsing it back out: the
         // title and the action items arrive as separate fields rather than as headings
         // this code would have to find.
         "output_config": {
             "format": {
                 "type": "json_schema",
-                "schema": schema(),
+                "schema": &job.schema,
             }
         },
         "messages": [{
             "role": "user",
-            "content": &prompts.user,
+            "content": job.user,
         }],
     });
 
@@ -865,14 +899,15 @@ fn summarize_anthropic(prompts: &Prompts, model: &str) -> Result<Summary> {
     match body.get("stop_reason").and_then(serde_json::Value::as_str) {
         Some("refusal") => {
             return Err(anyhow!(
-                "the model declined to summarise this recording. The transcript and \
-                 audio are untouched."
+                "the model declined to {}. The transcript and audio are untouched.",
+                job.task
             ))
         }
         Some("max_tokens") => {
             return Err(anyhow!(
-                "the summary was cut short because the recording is very long. Try \
-                 summarising a shorter recording."
+                "the answer was cut short because the recording is very long, so the \
+                 model could not {}.",
+                job.task
             ))
         }
         _ => {}
@@ -888,9 +923,9 @@ fn summarize_anthropic(prompts: &Prompts, model: &str) -> Result<Summary> {
         })
         .and_then(|block| block.get("text"))
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| anyhow!("the model returned no summary text"))?;
+        .ok_or_else(|| anyhow!("the model returned no text"))?;
 
-    Summary::parse(text).context("the model's summary did not match the expected shape")
+    Ok(text.to_string())
 }
 
 /// The same job against Google's Gemini API.
@@ -898,15 +933,15 @@ fn summarize_anthropic(prompts: &Prompts, model: &str) -> Result<Summary> {
 /// A different shape entirely — the schema lives in `generationConfig.responseSchema`,
 /// the system prompt in `systemInstruction`, and the answer comes back nested under
 /// `candidates`. Only this function knows any of that.
-fn summarize_gemini(prompts: &Prompts, model: &str) -> Result<Summary> {
-    across_thinking_dialects(|thinking| summarize_gemini_once(prompts, model, thinking))
+fn complete_gemini(job: &Job, model: &str) -> Result<String> {
+    across_thinking_dialects(|thinking| complete_gemini_once(job, model, thinking))
 }
 
-fn summarize_gemini_once(
-    prompts: &Prompts,
+fn complete_gemini_once(
+    job: &Job,
     model: &str,
     thinking: Option<&serde_json::Value>,
-) -> Result<Summary> {
+) -> Result<String> {
     let key = secrets::gemini_key()?.ok_or_else(|| {
         anyhow!(
             "no Gemini API key is set. Add one in settings — everything else in Hearsay \
@@ -918,9 +953,9 @@ fn summarize_gemini_once(
         // Set here as it is on the chat path: without it the model's own default ceiling
         // applies, which is lower than MAX_TOKENS, and a long summary comes back
         // truncated as a MAX_TOKENS finish with the work already paid for.
-        "maxOutputTokens": MAX_TOKENS,
+        "maxOutputTokens": job.max_tokens,
         "responseMimeType": "application/json",
-        "responseSchema": gemini_schema(),
+        "responseSchema": &job.gemini_schema,
     });
     // Nested, not beside `maxOutputTokens` — see `thinking_config`.
     if let Some(hint) = thinking {
@@ -928,10 +963,10 @@ fn summarize_gemini_once(
     }
 
     let request = serde_json::json!({
-        "systemInstruction": { "parts": [{ "text": &prompts.system }] },
+        "systemInstruction": { "parts": [{ "text": job.system }] },
         "contents": [{
             "role": "user",
-            "parts": [{ "text": &prompts.user }],
+            "parts": [{ "text": job.user }],
         }],
         "generationConfig": generation_config,
     });
@@ -1006,19 +1041,21 @@ fn summarize_gemini_once(
         .get("candidates")
         .and_then(serde_json::Value::as_array)
         .and_then(|list| list.first())
-        .ok_or_else(|| anyhow!("Gemini returned no summary"))?;
+        .ok_or_else(|| anyhow!("Gemini returned no answer"))?;
 
     // Same reason as the Anthropic path: find out why it stopped before reading content.
     match candidate.get("finishReason").and_then(serde_json::Value::as_str) {
         Some("SAFETY") | Some("PROHIBITED_CONTENT") => {
             return Err(anyhow!(
-                "Gemini declined to summarise this recording. The transcript and audio \
-                 are untouched."
+                "Gemini declined to {}. The transcript and audio are untouched.",
+                job.task
             ))
         }
         Some("MAX_TOKENS") => {
             return Err(anyhow!(
-                "the summary was cut short because the recording is very long."
+                "the answer was cut short because the recording is very long, so Gemini \
+                 could not {}.",
+                job.task
             ))
         }
         _ => {}
@@ -1031,9 +1068,9 @@ fn summarize_gemini_once(
         .and_then(|parts| parts.first())
         .and_then(|part| part.get("text"))
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| anyhow!("Gemini returned no summary text"))?;
+        .ok_or_else(|| anyhow!("Gemini returned no text"))?;
 
-    Summary::parse(text).context("Gemini's summary did not match the expected shape")
+    Ok(text.to_string())
 }
 
 /// The same fields as [`schema`], in the dialect Gemini accepts.

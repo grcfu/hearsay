@@ -355,7 +355,7 @@ fn clock(ms: u64) -> String {
 
 /// Reduces a title to something safe to write to disk: no separators, no control
 /// characters, no leading dot, and short enough for any filesystem.
-fn sanitize(title: &str) -> String {
+pub(crate) fn sanitize(title: &str) -> String {
     let mut out = String::new();
     let mut last_was_space = false;
 
