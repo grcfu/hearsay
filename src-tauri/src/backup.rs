@@ -27,16 +27,29 @@ pub fn nudge() {
 pub fn spawn(app: AppHandle, db: Arc<Database>) {
     std::thread::Builder::new()
         .name("hearsay-backup".into())
-        .spawn(move || loop {
-            if drive::is_connected() {
-                pass(&app, &db);
+        .spawn(move || {
+            let mut prepared = false;
+            loop {
+                if drive::is_connected() {
+                    // Once per run, and again after a failure: the folders are not needed for
+                    // anything to back up, so this never holds a pass back.
+                    if !prepared {
+                        match backup::prepare_folders(&db) {
+                            Ok(()) => prepared = true,
+                            Err(error) => {
+                                tracing::warn!("could not prepare the backup folders: {error:#}")
+                            }
+                        }
+                    }
+                    pass(&app, &db);
+                }
+                let Ok(nudged) = NUDGED.lock() else { return };
+                let Ok((mut nudged, _)) = WAKE.wait_timeout_while(nudged, IDLE, |nudged| !*nudged)
+                else {
+                    return;
+                };
+                *nudged = false;
             }
-            let Ok(nudged) = NUDGED.lock() else { return };
-            let Ok((mut nudged, _)) = WAKE.wait_timeout_while(nudged, IDLE, |nudged| !*nudged)
-            else {
-                return;
-            };
-            *nudged = false;
         })
         .map(|_| ())
         .unwrap_or_else(|error| tracing::error!("could not start the backup thread: {error}"));
@@ -60,7 +73,11 @@ fn pass(app: &AppHandle, db: &Database) {
         );
         match backup::back_up(db, event_id, speaker.as_deref()) {
             Ok(done) => {
-                tracing::info!("backed up recording {event_id} to {}/{}", backup::ROOT, done.folder);
+                tracing::info!(
+                    "backed up recording {event_id} to {}/{}",
+                    backup::ROOT,
+                    done.folder
+                );
                 let _ = app.emit(
                     "backup",
                     serde_json::json!({ "event_id": event_id, "stage": "done", "folder": done.folder }),

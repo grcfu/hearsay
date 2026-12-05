@@ -210,7 +210,7 @@ pub fn freeable(db: &Database) -> Result<Vec<Freeable>> {
             Some(Freeable { event, backup, bytes })
         })
         .collect();
-    out.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    out.sort_by_key(|item| std::cmp::Reverse(item.bytes));
     Ok(out)
 }
 
@@ -243,6 +243,21 @@ pub fn confirm_audio_in_drive(db: &Database, event_id: i64) -> Result<()> {
     }
     check_stored(&stored, &sha256_hex(&local), local.len() as u64)
         .context("the audio in Google Drive is not the same as the file here")
+}
+
+/// Makes `Hearsay Backups` and every section folder in Drive, if they are not there.
+///
+/// Done once when backups start rather than as each folder is first needed, so the user
+/// sees the whole structure at once — and can file their own copies into it. Under
+/// `drive.file` Hearsay cannot see a folder the user made by hand, so a section folder the
+/// user created would otherwise be shadowed by a second one of the same name.
+pub fn prepare_folders(db: &Database) -> Result<()> {
+    let token = drive::access_token()?;
+    let root = folder_id(db, &token, ROOT, None)?;
+    for name in classify::FOLDERS.iter().map(|(name, _)| *name).chain([UNSORTED]) {
+        folder_id(db, &token, name, Some(&root))?;
+    }
+    Ok(())
 }
 
 /// Uploads whatever of the backup is still missing, saving progress after each file.
