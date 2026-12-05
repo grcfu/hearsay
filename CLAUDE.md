@@ -837,6 +837,22 @@ request, and may already have been copied by hand. Reconnecting does not move th
 - **A summary written later does not update the backup.** The `.md` is the transcript as
   it stood when it was sent.
 
+### Free up space
+
+Settings → Backup lists recordings whose audio is **backed up and still on this Mac**,
+largest first, and deletes the audio of exactly the ones the user ticks — §8d's deletion,
+for several at once. Nothing is ticked to begin with, and nothing here ever runs by
+itself.
+
+- **Listing is not deleting.** The list reads only the database and the disk. At the
+  moment of deletion each recording is checked against Drive again: the audio file must
+  still exist there, not be in the bin, and have the SHA-256 of the file on disk. One that
+  fails is kept, and shown with the reason.
+- **§8d's refusals all still apply**, through the same function: not while recording, not
+  while a pass is reading it, not before it is transcribed.
+- **Audio that was never backed up is never offered.** There is no path from this screen
+  to a file that exists only on this machine.
+
 ---
 
 ## 9. Secrets

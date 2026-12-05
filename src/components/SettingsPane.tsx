@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { ask } from "@tauri-apps/plugin-dialog";
+import { formatBytes } from "../format";
 import type { Settings, SystemStatus } from "../types";
 
 interface Props {
@@ -261,6 +263,7 @@ export function SettingsPane({ status, onStatusChange }: Props) {
             the files it creates there, nothing else in your Drive.
           </p>
           <DriveSection />
+          <FreeUpSpace />
         </section>
 
         <section>
@@ -794,6 +797,184 @@ function CaptureProbe() {
           {report.diagnosis}
         </p>
       )}
+    </div>
+  );
+}
+
+type FreeableAudio = {
+  event_id: number;
+  title: string;
+  started_at: string;
+  bytes: number;
+  folder: string;
+  backed_up_at: string | null;
+};
+
+type FreedSpace = {
+  deleted: number[];
+  bytes: number;
+  skipped: { event_id: number; reason: string }[];
+};
+
+/**
+ * Deleting audio from this Mac that is safely in Drive (§8f).
+ *
+ * Lists only recordings whose audio Drive confirmed at upload, and the user ticks which
+ * go — nothing is ticked to start with, and nothing here runs by itself. Each one is
+ * checked against Drive again at the moment of deletion; one that fails is kept and
+ * listed with the reason. Transcripts and summaries always stay.
+ */
+function FreeUpSpace() {
+  const [items, setItems] = useState<FreeableAudio[] | null>(null);
+  const [chosen, setChosen] = useState<Set<number>>(new Set());
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<FreedSpace | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setItems(await invoke<FreeableAudio[]>("freeable_audio"));
+    } catch {
+      setItems(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  if (!items) return null;
+
+  const total = items.reduce((sum, item) => sum + item.bytes, 0);
+  const selected = items.filter((item) => chosen.has(item.event_id));
+  const selectedBytes = selected.reduce((sum, item) => sum + item.bytes, 0);
+  const titleOf = (id: number) => items.find((item) => item.event_id === id)?.title ?? `#${id}`;
+
+  const toggle = (id: number) =>
+    setChosen((now) => {
+      const next = new Set(now);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  const free = async () => {
+    const confirmed = await ask(
+      `Delete the audio of ${selected.length} recording${selected.length === 1 ? "" : "s"} from this Mac, freeing ${formatBytes(selectedBytes)}?\n\nEach is checked against its copy in Google Drive first. Transcripts and summaries stay here.`,
+      { title: "Free up space", kind: "warning", okLabel: "Delete audio", cancelLabel: "Keep" },
+    );
+    if (!confirmed) return;
+    setBusy(true);
+    setFailure(null);
+    setResult(null);
+    try {
+      const freed = await invoke<FreedSpace>("free_up_space", {
+        eventIds: selected.map((item) => item.event_id),
+      });
+      setResult(freed);
+      setChosen(new Set());
+      await load();
+    } catch (problem) {
+      setFailure(String((problem as { message?: string })?.message ?? problem));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="panel" style={{ marginTop: 12 }}>
+      <div className="row" style={{ marginBottom: 6 }}>
+        <strong>Free up space</strong>
+        <span className="spacer" />
+        <span className="small muted">
+          {items.length === 0
+            ? "Nothing to free"
+            : `${items.length} backed up · ${formatBytes(total)} on this Mac`}
+        </span>
+      </div>
+      <p className="small muted" style={{ margin: "0 0 10px" }}>
+        Recordings whose audio is in your Drive. Tick the ones to delete from this Mac;
+        the transcript and summary stay, and the audio stays in Drive.
+      </p>
+
+      {items.length > 0 ? (
+        <>
+          <div className="row small" style={{ marginBottom: 6 }}>
+            <button
+              type="button"
+              className="link"
+              onClick={() =>
+                setChosen(
+                  selected.length === items.length
+                    ? new Set()
+                    : new Set(items.map((item) => item.event_id)),
+                )
+              }
+            >
+              {selected.length === items.length ? "Select none" : "Select all"}
+            </button>
+          </div>
+          <div className="free-list">
+            {items.map((item) => (
+              <label key={item.event_id} className="row small free-row">
+                <input
+                  type="checkbox"
+                  checked={chosen.has(item.event_id)}
+                  onChange={() => toggle(item.event_id)}
+                />
+                <span className="free-title">
+                  {item.title}
+                  <span className="muted">
+                    {" · "}
+                    {new Date(item.started_at).toLocaleDateString(undefined, {
+                      month: "short",
+                      day: "numeric",
+                      year: "numeric",
+                    })}
+                    {" · "}
+                    {item.folder}
+                  </span>
+                </span>
+                <span className="spacer" />
+                <span className="muted">{formatBytes(item.bytes)}</span>
+              </label>
+            ))}
+          </div>
+          <div className="row" style={{ marginTop: 10 }}>
+            <button
+              type="button"
+              className="button destructive"
+              disabled={busy || selected.length === 0}
+              onClick={free}
+            >
+              {busy
+                ? "Checking Drive…"
+                : selected.length === 0
+                  ? "Delete audio"
+                  : `Delete audio of ${selected.length} · ${formatBytes(selectedBytes)}`}
+            </button>
+          </div>
+        </>
+      ) : null}
+
+      {result ? (
+        <div className="small" style={{ marginTop: 8 }}>
+          <p className="muted" style={{ margin: 0 }}>
+            Freed {formatBytes(result.bytes)} from {result.deleted.length} recording
+            {result.deleted.length === 1 ? "" : "s"}.
+          </p>
+          {result.skipped.map((skip) => (
+            <p key={skip.event_id} style={{ margin: "4px 0 0", color: "var(--danger)" }}>
+              Kept “{titleOf(skip.event_id)}”: {skip.reason}
+            </p>
+          ))}
+        </div>
+      ) : null}
+      {failure ? (
+        <p className="small" style={{ margin: "8px 0 0", color: "var(--danger)" }}>
+          {failure}
+        </p>
+      ) : null}
     </div>
   );
 }
