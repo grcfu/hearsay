@@ -9,6 +9,7 @@ pub mod compress;
 pub mod db;
 pub mod dedupe;
 pub mod export;
+pub mod google;
 pub mod paths;
 pub mod secrets;
 pub mod storage;
